@@ -1,0 +1,292 @@
+use crate::engine::{Doc, Layer, fits};
+use image::{
+    DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage,
+    codecs::jpeg::JpegEncoder,
+};
+use std::{
+    fs::{self, File},
+    io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write},
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+type FileResult<T> = Result<T, Box<dyn std::error::Error>>;
+const MAGIC: &[u8; 8] = b"RPAINT\0\x01";
+
+fn extension(path: &Path) -> String {
+    path.extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase()
+}
+
+pub fn load(path: &Path) -> Result<Doc, String> {
+    read_file(path).map_err(|e| e.to_string())
+}
+
+fn read_file(path: &Path) -> FileResult<Doc> {
+    let file = File::open(path)?;
+    let info = file.metadata()?;
+    if !info.is_file() || info.len() > 384 << 20 {
+        return Err("Choose an image file under 384 MB".into());
+    }
+    let reader = BufReader::new(file);
+    if extension(path) == "rpaint" {
+        return read_project(reader);
+    }
+    let mut input = ImageReader::new(reader).with_guessed_format()?;
+    if !matches!(
+        input.format(),
+        Some(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP)
+    ) {
+        return Err("Open a PNG, JPEG, WebP or .rpaint project".into());
+    }
+    input.limits(limits(8192, 8192));
+    let mut decoder = input.into_decoder()?;
+    let (w, h) = decoder.dimensions();
+    if !fits(w, h, 1) {
+        return Err("Image is too large".into());
+    }
+    let orientation = decoder.orientation()?;
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    Ok(Doc {
+        active: 0,
+        layers: vec![Layer {
+            visible: true,
+            name: path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            opacity: 255,
+            pixels: image.into_rgba8().into(),
+        }],
+    })
+}
+
+fn limits(w: u32, h: u32) -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(w);
+    limits.max_image_height = Some(h);
+    limits
+}
+
+fn bytes<const N: usize>(input: &mut impl Read) -> std::io::Result<[u8; N]> {
+    let mut buf = [0; N];
+    input.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn read_project(mut input: impl Read) -> FileResult<Doc> {
+    if &bytes(&mut input)? != MAGIC {
+        return Err("Invalid or unsupported RatiPaint project".into());
+    }
+    let w = u32::from_le_bytes(bytes(&mut input)?);
+    let h = u32::from_le_bytes(bytes(&mut input)?);
+    let [count, active] = bytes(&mut input)?.map(usize::from);
+    if active >= count || !fits(w, h, count) {
+        return Err("Invalid project size or layer count".into());
+    }
+    let mut layers = Vec::with_capacity(count);
+    for _ in 0..count {
+        let [visible, opacity] = bytes(&mut input)?;
+        let mut name = vec![0; u16::from_le_bytes(bytes(&mut input)?) as usize];
+        input.read_exact(&mut name)?;
+        let len = u32::from_le_bytes(bytes(&mut input)?);
+        if visible > 1 || len > 5 * w * h + 65536 {
+            return Err("Invalid layer header".into());
+        }
+        let mut data = Vec::new();
+        (&mut input).take(u64::from(len)).read_to_end(&mut data)?;
+        if data.len() != len as usize || !data.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82") {
+            return Err("Incomplete layer".into());
+        }
+        let mut png = ImageReader::with_format(Cursor::new(data), ImageFormat::Png);
+        png.limits(limits(w, h));
+        let decoder = png.into_decoder()?;
+        if decoder.dimensions() != (w, h) || decoder.color_type() != image::ColorType::Rgba8 {
+            return Err("Invalid layer image".into());
+        }
+        let mut pixels = RgbaImage::new(w, h);
+        decoder.read_image(&mut pixels)?;
+        layers.push(Layer {
+            name: String::from_utf8(name)?,
+            visible: visible == 1,
+            opacity,
+            pixels: pixels.into(),
+        });
+    }
+    if input.read(&mut [0])? != 0 {
+        return Err("Unexpected data after layers".into());
+    }
+    Ok(Doc { layers, active })
+}
+
+fn write_project(doc: &Doc, out: &mut BufWriter<File>) -> FileResult<()> {
+    let [w, h] = doc.size();
+    out.write_all(MAGIC)?;
+    out.write_all(&w.to_le_bytes())?;
+    out.write_all(&h.to_le_bytes())?;
+    out.write_all(&[doc.layers.len() as u8, doc.active as u8])?;
+    for layer in &doc.layers {
+        if layer.pixels.dimensions() != (w, h) {
+            return Err("Layer size differs from canvas".into());
+        }
+        out.write_all(&[u8::from(layer.visible), layer.opacity])?;
+        out.write_all(&u16::try_from(layer.name.len())?.to_le_bytes())?;
+        out.write_all(layer.name.as_bytes())?;
+        let offset = out.stream_position()?;
+        out.write_all(&[0; 4])?;
+        layer.pixels.write_to(out, ImageFormat::Png)?;
+        let end = out.stream_position()?;
+        let len = u32::try_from(end - offset - 4)?;
+        out.seek(SeekFrom::Start(offset))?;
+        out.write_all(&len.to_le_bytes())?;
+        out.seek(SeekFrom::Start(end))?;
+    }
+    Ok(())
+}
+
+fn encode(doc: &Doc, ext: &str, out: &mut BufWriter<File>) -> FileResult<()> {
+    if doc.active >= doc.layers.len() {
+        return Err("No active layer".into());
+    }
+    let [w, h] = doc.size();
+    if !fits(w, h, doc.layers.len()) {
+        return Err("Project is too large".into());
+    }
+    match ext {
+        "rpaint" => write_project(doc, out)?,
+        "png" => doc.composite().write_to(out, ImageFormat::Png)?,
+        "jpg" | "jpeg" => {
+            let mut pixels = doc.composite();
+            for pixel in pixels.pixels_mut() {
+                let a = u16::from(pixel[3]);
+                for c in &mut pixel.0[..3] {
+                    *c = (255 - ((255 - u16::from(*c)) * a + 127) / 255) as u8;
+                }
+                pixel[3] = 255;
+            }
+            JpegEncoder::new_with_quality(out, 94).encode_image(&pixels)?;
+        }
+        _ => return Err("Save as .rpaint, .png, .jpg or .jpeg".into()),
+    }
+    Ok(())
+}
+
+pub fn save(doc: &Doc, path: &Path) -> Result<(), String> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = path.with_file_name(format!(".ratipaint-{}-{nonce}.tmp", std::process::id()));
+    let mut options = File::options();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| e.to_string())?;
+    let replace = || -> FileResult<()> {
+        let mut writer = BufWriter::new(file);
+        encode(doc, &extension(path), &mut writer)?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        drop(writer);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    };
+    replace().map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    fn example() -> Doc {
+        let layer = Layer {
+            name: "Ink 水".into(),
+            visible: true,
+            opacity: 255,
+            pixels: RgbaImage::from_pixel(8, 6, Rgba([12, 34, 56, 0])).into(),
+        };
+        let mut top = layer.clone();
+        top.opacity = 72;
+        top.visible = false;
+        top.pixels = RgbaImage::from_pixel(8, 6, Rgba([255, 171, 4, 221])).into();
+        Doc {
+            active: 1,
+            layers: vec![layer, top],
+        }
+    }
+
+    fn path(ext: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("ratipaint-test-{}.{ext}", std::process::id()))
+    }
+
+    #[test]
+    fn layered_roundtrip_and_failed_replace() {
+        let file = path("RPAINT");
+        let mut doc = example();
+        save(&doc, &file).unwrap();
+        let loaded = load(&file).unwrap();
+        assert_eq!(loaded.active, 1);
+        assert_eq!(loaded.layers.len(), 2);
+        for (a, b) in loaded.layers.iter().zip(&doc.layers) {
+            assert_eq!(
+                (&a.name, a.visible, a.opacity, &a.pixels),
+                (&b.name, b.visible, b.opacity, &b.pixels)
+            );
+        }
+        let data = fs::read(&file).unwrap();
+        doc.layers[1].name = "x".repeat(65536);
+        assert!(save(&doc, &file).is_err());
+        assert_eq!(fs::read(&file).unwrap(), data);
+        assert!(read_project(&data[..data.len() - 1]).is_err());
+        fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn rotates_jpeg_from_exif() {
+        use image::ImageEncoder;
+        let file = path("rotated.jpg");
+        let mut encoder = JpegEncoder::new(File::create(&file).unwrap());
+        let rotate_90 = vec![
+            73, 73, 42, 0, 8, 0, 0, 0, 1, 0, 18, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        encoder.set_exif_metadata(rotate_90).unwrap();
+        encoder.encode_image(&example().composite()).unwrap();
+        drop(encoder);
+        let loaded = load(&file).unwrap();
+        fs::remove_file(file).unwrap();
+        assert_eq!(loaded.size(), [6, 8]);
+    }
+
+    #[test]
+    fn flat_formats() {
+        let doc = example();
+        for ext in ["png", "JPEG", "webp"] {
+            let file = path(ext);
+            if ext == "webp" {
+                doc.composite().save(&file).unwrap();
+            } else {
+                save(&doc, &file).unwrap();
+            }
+            let loaded = load(&file).unwrap();
+            fs::remove_file(file).unwrap();
+            assert_eq!(loaded.size(), [8, 6]);
+            let pixel = loaded.layers[0].pixels[(0, 0)];
+            if ext == "JPEG" {
+                assert!(pixel.0.iter().all(|&c| c >= 253));
+            } else {
+                assert_eq!(pixel[3], 0);
+            }
+        }
+    }
+}
