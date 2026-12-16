@@ -128,7 +128,8 @@ impl Editor {
         style.visuals.selection.bg_fill = Color32::from_rgb(29, 86, 83);
         style.visuals.selection.stroke = Stroke::new(1., ACCENT);
         style.visuals.interact_cursor = Some(CursorIcon::PointingHand);
-        ctx.set_style(style);
+        ctx.set_theme(Theme::Dark);
+        ctx.set_style_of(Theme::Dark, style);
         let mut app = Self {
             doc: Doc::new(1200, 900),
             undo: vec![],
@@ -394,42 +395,47 @@ impl Editor {
             return;
         }
         self.transfer(ctx);
-        let pressed = |k| ctx.input(|i| i.key_pressed(k));
-        if ctx.input(|i| i.modifiers.command) {
-            let shift = ctx.input(|i| i.modifiers.shift);
-            if pressed(Key::Z) {
-                self.history(!shift)
-            }
-            if pressed(Key::O) {
-                self.browse()
-            }
-            if pressed(Key::N) {
-                self.request(Action::New)
-            }
-            if pressed(Key::S) {
-                self.write(false, shift);
-            }
-            if pressed(Key::E) {
-                self.write(true, shift);
-            }
-            if pressed(Key::Num0) {
-                self.zoom = 0.
-            }
-        } else {
-            for (tool, _, key) in TOOLS {
-                if pressed(key) {
-                    self.tool = tool;
+        let keys = ctx.input(|input| {
+            input
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => Some((*key, *modifiers)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        for (key, modifiers) in keys {
+            if modifiers.command || modifiers.ctrl {
+                match key {
+                    Key::Z => self.history(!modifiers.shift),
+                    Key::O => self.browse(),
+                    Key::N => self.request(Action::New),
+                    Key::S | Key::E => {
+                        self.write(key == Key::E, modifiers.shift);
+                    }
+                    Key::Num0 => self.zoom = 0.,
+                    _ => {}
+                }
+            } else {
+                if let Some((tool, _, _)) = TOOLS.iter().find(|(_, _, k)| *k == key) {
+                    self.tool = *tool;
                     self.crop = None
                 }
+                match key {
+                    Key::Escape => self.crop = None,
+                    Key::OpenBracket => self.size = self.size.saturating_sub(2).max(1),
+                    Key::CloseBracket => self.size = (self.size + 2).min(512),
+                    _ => {}
+                }
             }
-            if pressed(Key::Escape) {
-                self.crop = None
-            }
-            if pressed(Key::OpenBracket) {
-                self.size = self.size.saturating_sub(2).max(1)
-            }
-            if pressed(Key::CloseBracket) {
-                self.size = (self.size + 2).min(512)
+            if self.pending.is_some() {
+                break;
             }
         }
     }
@@ -1079,6 +1085,7 @@ fn stroke_undo_redo_and_replacement_guard() {
     };
     let frame = |app: &mut Editor, events| {
         let input = RawInput {
+            system_theme: Some(Theme::Light),
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 780.))),
             events,
             ..Default::default()
@@ -1086,6 +1093,7 @@ fn stroke_undo_redo_and_replacement_guard() {
         ctx.run(input, |ctx| app.frame(ctx))
     };
     frame(&mut app, vec![]);
+    assert_eq!(ctx.style().visuals.selection.stroke.color, ACCENT);
     frame(
         &mut app,
         vec![Event::PointerMoved(start), mouse(start, true)],
@@ -1101,10 +1109,26 @@ fn stroke_undo_redo_and_replacement_guard() {
     assert_eq!(app.undo.len(), 1);
     let painted = app.doc.composite();
     assert_eq!(painted[(50, 40)].0, [29, 33, 44, 255]);
-    app.history(true);
+    let undo = |shift| {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key: Key::Z,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers {
+                    command: true,
+                    ctrl: true,
+                    shift,
+                    ..Default::default()
+                },
+            })
+            .to_vec()
+    };
+    frame(&mut app, undo(false));
     assert_eq!(app.doc.composite()[(50, 40)].0, [255; 4]);
     assert_eq!(app.saved, app.rev);
-    app.history(false);
+    frame(&mut app, undo(true));
     assert_eq!(app.doc.composite(), painted);
     app.request(Action::Open(PathBuf::new()));
     assert!(matches!(app.pending, Some(Action::Open(_))));
