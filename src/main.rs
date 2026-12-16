@@ -2,12 +2,18 @@ mod engine;
 mod files;
 mod selection;
 mod tools;
+#[cfg(target_arch = "wasm32")]
+mod web;
+#[cfg(target_arch = "wasm32")]
+fn main() {}
 
 use eframe::egui::*;
 use engine::Doc;
+#[cfg(not(target_arch = "wasm32"))]
 use rfd::FileDialog;
 use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
@@ -87,11 +93,25 @@ struct Editor {
     texture: Option<TextureHandle>,
     checker: TextureHandle,
     fit: bool,
+    inspector: bool,
+    #[cfg(target_arch = "wasm32")]
+    web: web::Browser,
+    #[cfg(not(target_arch = "wasm32"))]
     clipboard: Option<arboard::Clipboard>,
     movement: Option<[i32; 2]>,
 }
 
 impl Editor {
+    fn has_copy(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            true
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.web.has_copy()
+        }
+    }
     fn new(ctx: &Context, path: Option<PathBuf>) -> Self {
         let mut style = Style {
             visuals: Visuals::dark(),
@@ -108,7 +128,8 @@ impl Editor {
         style.visuals.selection.bg_fill = Color32::from_rgb(29, 86, 83);
         style.visuals.selection.stroke = Stroke::new(1., ACCENT);
         style.visuals.interact_cursor = Some(CursorIcon::PointingHand);
-        ctx.set_style(style);
+        ctx.set_theme(Theme::Dark);
+        ctx.set_style_of(Theme::Dark, style);
         let mut app = Self {
             doc: Doc::new(1200, 900),
             undo: vec![],
@@ -135,6 +156,10 @@ impl Editor {
                 TextureOptions::NEAREST_REPEAT,
             ),
             fit: true,
+            inspector: false,
+            #[cfg(target_arch = "wasm32")]
+            web: web::Browser::new(ctx),
+            #[cfg(not(target_arch = "wasm32"))]
             clipboard: None,
             movement: None,
         };
@@ -205,6 +230,7 @@ impl Editor {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn open(&mut self, p: PathBuf) {
         match files::load(&p) {
             Ok(doc) => self.reset(doc, Some(p)),
@@ -223,16 +249,19 @@ impl Editor {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn image_dialog() -> FileDialog {
         FileDialog::new().add_filter("Images", &["rpaint", "png", "jpeg", "jpg", "webp"])
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn browse(&mut self) {
         if let Some(p) = Self::image_dialog().pick_file() {
             self.request(Action::Open(p))
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn write(&mut self, export: bool, save_as: bool) -> bool {
         let ext = if export { "png" } else { "rpaint" };
         let current = self.path.as_ref();
@@ -360,53 +389,69 @@ impl Editor {
         if ctx.wants_keyboard_input() || self.pending.is_some() || self.last.is_some() {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.first()?.path.clone()) {
             self.request(Action::Open(p));
             return;
         }
         self.transfer(ctx);
-        let pressed = |k| ctx.input(|i| i.key_pressed(k));
-        if ctx.input(|i| i.modifiers.command) {
-            let shift = ctx.input(|i| i.modifiers.shift);
-            if pressed(Key::Z) {
-                self.history(!shift)
-            }
-            if pressed(Key::O) {
-                self.browse()
-            }
-            if pressed(Key::N) {
-                self.request(Action::New)
-            }
-            if pressed(Key::S) {
-                self.write(false, shift);
-            }
-            if pressed(Key::E) {
-                self.write(true, true);
-            }
-            if pressed(Key::Num0) {
-                self.zoom = 0.
-            }
-        } else {
-            for (tool, _, key) in TOOLS {
-                if pressed(key) {
-                    self.tool = tool;
+        let keys = ctx.input(|input| {
+            input
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => Some((*key, *modifiers)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        for (key, modifiers) in keys {
+            if modifiers.command || modifiers.ctrl {
+                match key {
+                    Key::Z => self.history(!modifiers.shift),
+                    Key::O => self.browse(),
+                    Key::N => self.request(Action::New),
+                    Key::S | Key::E => {
+                        self.write(key == Key::E, modifiers.shift);
+                    }
+                    Key::Num0 => self.zoom = 0.,
+                    _ => {}
+                }
+            } else {
+                if let Some((tool, _, _)) = TOOLS.iter().find(|(_, _, k)| *k == key) {
+                    self.tool = *tool;
                     self.crop = None
                 }
+                match key {
+                    Key::Escape => self.crop = None,
+                    Key::OpenBracket => self.size = self.size.saturating_sub(2).max(1),
+                    Key::CloseBracket => self.size = (self.size + 2).min(512),
+                    _ => {}
+                }
             }
-            if pressed(Key::Escape) {
-                self.crop = None
-            }
-            if pressed(Key::OpenBracket) {
-                self.size = self.size.saturating_sub(2).max(1)
-            }
-            if pressed(Key::CloseBracket) {
-                self.size = (self.size + 2).min(512)
+            if self.pending.is_some() {
+                break;
             }
         }
     }
 
     fn top(&mut self, ui: &mut Ui) {
-        ui.colored_label(ACCENT, RichText::new("RatiPaint").strong().size(17.));
+        let compact = ui.max_rect().width() < 810.;
+        if ui.ctx().screen_rect().width() < 660. {
+            if ui
+                .button(if self.inspector { "Canvas" } else { "Controls" })
+                .clicked()
+            {
+                self.inspector = !self.inspector
+            }
+        } else {
+            ui.colored_label(ACCENT, RichText::new("RatiPaint").strong().size(17.));
+        }
         ui.separator();
         if self.pending.is_some() {
             self.action_bar(ui);
@@ -425,12 +470,23 @@ impl Editor {
         }
         if ui
             .button("Save")
-            .on_hover_text("Save project · Shift + click for Save As")
+            .on_hover_text(if cfg!(target_arch = "wasm32") {
+                "Download project"
+            } else {
+                "Save project · Shift + click for Save As"
+            })
             .clicked()
         {
             self.write(false, ui.input(|i| i.modifiers.shift));
         }
-        if ui.button("Export").on_hover_text("PNG or JPEG").clicked() {
+        if cfg!(target_arch = "wasm32") {
+            if ui.button("PNG").on_hover_text("Export PNG").clicked() {
+                self.write(true, false);
+            }
+            if ui.button("JPG").on_hover_text("Export JPEG").clicked() {
+                self.write(true, true);
+            }
+        } else if ui.button("Export").on_hover_text("PNG or JPEG").clicked() {
             self.write(true, true);
         }
         let [w, h] = self.doc.size();
@@ -442,7 +498,7 @@ impl Editor {
             {
                 self.place_file()
             }
-            if ui.button("Paste").clicked() {
+            if (!cfg!(target_arch = "wasm32") || self.has_copy()) && ui.button("Paste").clicked() {
                 self.paste()
             }
         }
@@ -453,7 +509,7 @@ impl Editor {
         if !self.redo.is_empty() && ui.button("Redo").clicked() {
             self.history(false)
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let mut transform = |ui: &mut Ui| {
             if ui.button("Resize").clicked() {
                 self.request(Action::Resize)
             }
@@ -472,7 +528,12 @@ impl Editor {
                 self.edit(Doc::rotate);
                 self.zoom = 0.
             }
-        });
+        };
+        if compact {
+            transform(ui);
+        } else {
+            ui.with_layout(Layout::right_to_left(Align::Center), transform);
+        }
     }
 
     fn tools(&mut self, ui: &mut Ui) {
@@ -921,10 +982,23 @@ impl Editor {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.request(Action::Close)
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let size = ctx.screen_rect().size() * ctx.zoom_factor();
+            let scale = (size.x / 410.).min(size.y / 630.).clamp(0.45, 1.);
+            if (ctx.zoom_factor() - scale).abs() > 0.002 {
+                ctx.set_zoom_factor(scale)
+            }
+            self.web_input(ctx);
+        }
         self.shortcuts(ctx);
         let panel = Frame::NONE.fill(PANEL).inner_margin(10.);
         TopBottomPanel::top("actions").frame(panel).show(ctx, |ui| {
-            ui.horizontal(|ui| self.top(ui));
+            if ui.available_width() < 810. {
+                ui.horizontal_wrapped(|ui| self.top(ui));
+            } else {
+                ui.horizontal(|ui| self.top(ui));
+            }
         });
         TopBottomPanel::bottom("info").frame(panel).show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -965,13 +1039,23 @@ impl Editor {
             .show(ctx, |ui| {
                 ui.add_enabled_ui(enabled, |ui| self.tools(ui));
             });
-        SidePanel::right("inspector")
-            .resizable(false)
-            .exact_width(252.)
-            .frame(panel)
-            .show(ctx, |ui| {
+        let narrow = ctx.screen_rect().width() < 660.;
+        if narrow && self.inspector {
+            CentralPanel::default().frame(panel).show(ctx, |ui| {
+                ui.set_max_width(252.);
                 ui.add_enabled_ui(enabled, |ui| self.controls(ui));
             });
+            return;
+        }
+        if !narrow {
+            SidePanel::right("inspector")
+                .resizable(false)
+                .exact_width(252.)
+                .frame(panel)
+                .show(ctx, |ui| {
+                    ui.add_enabled_ui(enabled, |ui| self.controls(ui));
+                });
+        }
         CentralPanel::default()
             .frame(Frame::NONE.fill(BG))
             .show(ctx, |ui| self.canvas(ui));
@@ -980,7 +1064,9 @@ impl Editor {
 
 impl eframe::App for Editor {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        self.frame(ctx)
+        self.frame(ctx);
+        #[cfg(target_arch = "wasm32")]
+        self.guard();
     }
 }
 
@@ -999,6 +1085,7 @@ fn stroke_undo_redo_and_replacement_guard() {
     };
     let frame = |app: &mut Editor, events| {
         let input = RawInput {
+            system_theme: Some(Theme::Light),
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 780.))),
             events,
             ..Default::default()
@@ -1006,6 +1093,7 @@ fn stroke_undo_redo_and_replacement_guard() {
         ctx.run(input, |ctx| app.frame(ctx))
     };
     frame(&mut app, vec![]);
+    assert_eq!(ctx.style().visuals.selection.stroke.color, ACCENT);
     frame(
         &mut app,
         vec![Event::PointerMoved(start), mouse(start, true)],
@@ -1021,10 +1109,26 @@ fn stroke_undo_redo_and_replacement_guard() {
     assert_eq!(app.undo.len(), 1);
     let painted = app.doc.composite();
     assert_eq!(painted[(50, 40)].0, [29, 33, 44, 255]);
-    app.history(true);
+    let undo = |shift| {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key: Key::Z,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers {
+                    command: true,
+                    ctrl: true,
+                    shift,
+                    ..Default::default()
+                },
+            })
+            .to_vec()
+    };
+    frame(&mut app, undo(false));
     assert_eq!(app.doc.composite()[(50, 40)].0, [255; 4]);
     assert_eq!(app.saved, app.rev);
-    app.history(false);
+    frame(&mut app, undo(true));
     assert_eq!(app.doc.composite(), painted);
     app.request(Action::Open(PathBuf::new()));
     assert!(matches!(app.pending, Some(Action::Open(_))));

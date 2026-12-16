@@ -4,9 +4,14 @@ use image::{
     codecs::jpeg::JpegEncoder,
 };
 use std::{
-    fs::{self, File},
-    io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write},
+    io::{BufRead, Cursor, Read, Seek, SeekFrom, Write},
     path::Path,
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::{
+    fs::{self, File},
+    io::{BufReader, BufWriter},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -20,17 +25,25 @@ fn extension(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load(path: &Path) -> Result<Doc, String> {
-    read_file(path).map_err(|e| e.to_string())
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let info = file.metadata().map_err(|e| e.to_string())?;
+    if !info.is_file() {
+        return Err("Choose an image file".into());
+    }
+    read_file(path, BufReader::new(file), info.len()).map_err(|e| e.to_string())
 }
 
-fn read_file(path: &Path) -> FileResult<Doc> {
-    let file = File::open(path)?;
-    let info = file.metadata()?;
-    if !info.is_file() || info.len() > 384 << 20 {
+#[cfg(any(test, target_arch = "wasm32"))]
+pub fn decode(name: &Path, bytes: &[u8]) -> Result<Doc, String> {
+    read_file(name, Cursor::new(bytes), bytes.len() as u64).map_err(|e| e.to_string())
+}
+
+fn read_file(path: &Path, reader: impl BufRead + Seek, len: u64) -> FileResult<Doc> {
+    if len > 384 << 20 {
         return Err("Choose an image file under 384 MB".into());
     }
-    let reader = BufReader::new(file);
     if extension(path) == "rpaint" {
         return read_project(reader);
     }
@@ -123,7 +136,7 @@ fn read_project(mut input: impl Read) -> FileResult<Doc> {
     Ok(Doc { layers, active })
 }
 
-fn write_project(doc: &Doc, out: &mut BufWriter<File>) -> FileResult<()> {
+fn write_project(doc: &Doc, out: &mut (impl Write + Seek)) -> FileResult<()> {
     let [w, h] = doc.size();
     out.write_all(MAGIC)?;
     out.write_all(&w.to_le_bytes())?;
@@ -148,7 +161,7 @@ fn write_project(doc: &Doc, out: &mut BufWriter<File>) -> FileResult<()> {
     Ok(())
 }
 
-fn encode(doc: &Doc, ext: &str, out: &mut BufWriter<File>) -> FileResult<()> {
+fn encode(doc: &Doc, ext: &str, out: &mut (impl Write + Seek)) -> FileResult<()> {
     if doc.active >= doc.layers.len() {
         return Err("No active layer".into());
     }
@@ -175,6 +188,14 @@ fn encode(doc: &Doc, ext: &str, out: &mut BufWriter<File>) -> FileResult<()> {
     Ok(())
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
+pub fn encode_bytes(doc: &Doc, ext: &str) -> Result<Vec<u8>, String> {
+    let mut out = Cursor::new(Vec::new());
+    encode(doc, &ext.to_ascii_lowercase(), &mut out).map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn save(doc: &Doc, path: &Path) -> Result<(), String> {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -226,10 +247,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn in_memory_formats() {
+        let doc = example();
+        for ext in ["rpaint", "PNG", "jpg"] {
+            let name = format!("ink.{ext}");
+            let path = Path::new(&name);
+            let bytes = encode_bytes(&doc, ext).unwrap();
+            let loaded = decode(path, &bytes).unwrap();
+            assert_eq!(loaded.size(), doc.size());
+            match ext {
+                "rpaint" => {
+                    assert_eq!(loaded.active, doc.active);
+                    assert_eq!(loaded.layers[1].pixels, doc.layers[1].pixels);
+                    assert!(!loaded.layers[1].visible);
+                    assert!(decode(path, &bytes[..bytes.len() - 1]).is_err());
+                }
+                "PNG" => assert_eq!(loaded.composite(), doc.composite()),
+                _ => assert!(loaded.composite()[(0, 0)].0.iter().all(|&c| c >= 253)),
+            }
+        }
+        assert!(encode_bytes(&doc, "txt").is_err());
+        assert!(decode(Path::new("bad.png"), b"bad").is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn path(ext: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("ratipaint-test-{}.{ext}", std::process::id()))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn layered_roundtrip_and_failed_replace() {
         let file = path("RPAINT");
@@ -245,6 +292,7 @@ mod tests {
             );
         }
         let data = fs::read(&file).unwrap();
+        assert_eq!(data, encode_bytes(&doc, "rpaint").unwrap());
         doc.layers[1].name = "x".repeat(65536);
         assert!(save(&doc, &file).is_err());
         assert_eq!(fs::read(&file).unwrap(), data);
@@ -252,6 +300,7 @@ mod tests {
         fs::remove_file(file).unwrap();
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn rotates_jpeg_from_exif() {
         use image::ImageEncoder;
@@ -268,6 +317,7 @@ mod tests {
         assert_eq!(loaded.size(), [6, 8]);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn flat_formats() {
         let doc = example();

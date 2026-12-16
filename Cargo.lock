@@ -2262,7 +2262,11 @@ dependencies = [
  "arboard",
  "eframe",
  "image",
+ "js-sys",
  "rfd",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

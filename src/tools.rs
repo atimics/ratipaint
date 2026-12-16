@@ -1,8 +1,10 @@
 use super::*;
+#[cfg(not(target_arch = "wasm32"))]
 use arboard::{Clipboard, ImageData};
 use image::RgbaImage;
 
 impl Editor {
+    #[cfg(not(target_arch = "wasm32"))]
     fn clipboard(&mut self) -> Result<&mut Clipboard, arboard::Error> {
         if self.clipboard.is_none() {
             self.clipboard = Some(Clipboard::new()?)
@@ -10,6 +12,17 @@ impl Editor {
         Ok(self.clipboard.as_mut().unwrap())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn copy_pixels(&mut self, pixels: RgbaImage) -> Result<(), String> {
+        let data = ImageData {
+            width: pixels.width() as usize,
+            height: pixels.height() as usize,
+            bytes: pixels.into_raw().into(),
+        };
+        self.clipboard()
+            .and_then(|c| c.set_image(data))
+            .map_err(|e| e.to_string())
+    }
     fn copy(&mut self, cut: bool) {
         if !self.doc.layers[self.doc.active].visible {
             self.status = "Layer hidden".into();
@@ -18,13 +31,8 @@ impl Editor {
         let [w, h] = self.doc.size();
         let rect = self.crop.unwrap_or([0, 0, w, h]);
         let pixels = self.doc.extract(rect);
-        let data = ImageData {
-            width: pixels.width() as usize,
-            height: pixels.height() as usize,
-            bytes: pixels.into_raw().into(),
-        };
-        if let Err(e) = self.clipboard().and_then(|c| c.set_image(data)) {
-            self.status = e.to_string();
+        if let Err(e) = self.copy_pixels(pixels) {
+            self.status = e;
             return;
         }
         if cut {
@@ -36,7 +44,7 @@ impl Editor {
         }
     }
 
-    fn place(&mut self, pixels: RgbaImage, name: String) {
+    pub(super) fn place(&mut self, pixels: RgbaImage, name: String) {
         let mut doc = self.doc.clone();
         if doc.place(pixels, name) {
             self.edit(|d| *d = doc);
@@ -46,6 +54,7 @@ impl Editor {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn paste(&mut self) {
         let Ok(data) = self.clipboard().and_then(|c| c.get_image()) else {
             self.status = "No image available on the clipboard".into();
@@ -70,7 +79,9 @@ impl Editor {
             self.copy(true)
         } else if ctx.input(|i| i.events.contains(&Event::Copy)) {
             self.copy(false)
-        } else if ctx.input(|i| i.modifiers.command && i.key_released(Key::V)) {
+        } else if !cfg!(target_arch = "wasm32")
+            && ctx.input(|i| i.modifiers.command && i.key_released(Key::V))
+        {
             self.paste()
         } else if let Some(rect) = self.crop
             && self.doc.layers[self.doc.active].visible
@@ -128,6 +139,7 @@ impl Editor {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn place_file(&mut self) {
         let Some(path) = Self::image_dialog().pick_file() else {
             return;
