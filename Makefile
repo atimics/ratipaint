@@ -15,12 +15,14 @@ app:
 	codesign --force --sign - target/RatiPaint.app
 	codesign --verify --strict target/RatiPaint.app
 
+AI_FILES := web/ai.mjs web/cache.mjs web/generate.mjs web/local.mjs web/router.mjs
+
 .PHONY: web
 web:
 	CARGO_PROFILE_RELEASE_STRIP=debuginfo cargo build --release --locked --target wasm32-unknown-unknown
 	wasm-bindgen --target web --no-typescript --remove-name-section --remove-producers-section --out-dir target/bindings --out-name ratipaint target/build/wasm32-unknown-unknown/release/ratipaint.wasm
 	@set -e; \
-	revision=$$(cat target/bindings/ratipaint.js target/bindings/ratipaint_bg.wasm | shasum -a 256 | cut -c1-16); \
+	revision=$$(cat target/bindings/ratipaint.js target/bindings/ratipaint_bg.wasm $(AI_FILES) | shasum -a 256 | cut -c1-16); \
 	mkdir -p "target/site/$$revision"; \
-	cp target/bindings/ratipaint.js target/bindings/ratipaint_bg.wasm "target/site/$$revision/"; \
-	sed "s|./ratipaint\.js|./$$revision/ratipaint.js|" web/index.html > target/site/index.html
+	cp target/bindings/ratipaint.js target/bindings/ratipaint_bg.wasm $(AI_FILES) "target/site/$$revision/"; \
+	sed "s|\./build/|./$$revision/|" web/index.html > target/site/index.html
