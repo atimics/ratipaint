@@ -132,6 +132,7 @@ impl Job {
             return Err("Batch inputs must be under 16 megapixels".into());
         }
         let layer = engine::Layer {
+            blend: Default::default(),
             name: String::new(),
             pixels: doc.composite().into(),
             visible: true,

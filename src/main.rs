@@ -1,6 +1,9 @@
 mod batch;
 mod chrome;
+mod commands;
+use commands::Cmd;
 mod design;
+mod effects;
 mod engine;
 mod files;
 mod finish;
@@ -107,10 +110,12 @@ struct Editor {
     checker: TextureHandle,
     fit: bool,
     inspector: bool,
+    search: commands::Finder,
     panel: studio::Inspector,
     paint: paint::Paint,
     batch: batch::Batch,
     design: design::Design,
+    effects: effects::Effects,
     finish: finish::Finish,
     #[cfg(target_arch = "wasm32")]
     web: web::Browser,
@@ -192,10 +197,12 @@ impl Editor {
             ),
             fit: true,
             inspector: false,
+            search: Default::default(),
             panel: Default::default(),
             paint: Default::default(),
             batch: Default::default(),
             design: Default::default(),
+            effects: Default::default(),
             finish: Default::default(),
             #[cfg(target_arch = "wasm32")]
             web: web::Browser::new(ctx),
@@ -221,6 +228,7 @@ impl Editor {
     }
 
     fn invalidate(&mut self) {
+        self.effects.holding = false;
         self.panel.clear();
         self.finish = Default::default();
         self.texture = None;
@@ -282,6 +290,7 @@ impl Editor {
 
     fn request(&mut self, action: Action) {
         self.last = None;
+        self.search = Default::default();
         match action {
             Action::Open(p) if self.rev == self.saved => self.open(p),
             other => {
@@ -305,7 +314,11 @@ impl Editor {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn write(&mut self, export: bool, save_as: bool) -> bool {
-        let ext = if export { "png" } else { "rpaint" };
+        let ext = match (export, save_as) {
+            (true, true) => "jpg",
+            (true, false) => "png",
+            _ => "rpaint",
+        };
         let current = self.path.as_ref();
         let target = current
             .filter(|p| {
@@ -428,7 +441,11 @@ impl Editor {
     }
 
     fn shortcuts(&mut self, ctx: &Context) {
-        if ctx.wants_keyboard_input() || self.pending.is_some() || self.last.is_some() {
+        if self.search.open
+            || ctx.wants_keyboard_input()
+            || self.pending.is_some()
+            || self.last.is_some()
+        {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -455,28 +472,31 @@ impl Editor {
         for (key, modifiers) in keys {
             if modifiers.command || modifiers.ctrl {
                 match key {
-                    Key::Z => self.history(!modifiers.shift),
-                    Key::O => self.browse(),
-                    Key::N => self.request(Action::New),
-                    Key::S | Key::E => {
-                        self.write(key == Key::E, modifiers.shift);
-                    }
-                    Key::Num0 => self.zoom = 0.,
+                    Key::Z => self.run(if modifiers.shift {
+                        Cmd::Redo
+                    } else {
+                        Cmd::Undo
+                    }),
+                    Key::K => self.run(Cmd::Search),
+                    Key::O => self.run(Cmd::Open),
+                    Key::N => self.run(Cmd::New),
+                    Key::S => self.run(Cmd::Save(modifiers.shift)),
+                    Key::E => self.run(Cmd::Export(modifiers.shift)),
+                    Key::Num0 => self.run(Cmd::Fit),
                     _ => {}
                 }
             } else {
                 if let Some((tool, _, _)) = TOOLS.iter().find(|(_, _, k)| *k == key) {
-                    self.tool = *tool;
-                    self.crop = None
+                    self.run(Cmd::PickTool(*tool))
                 }
                 match key {
-                    Key::Escape => self.crop = None,
+                    Key::Escape => self.run(Cmd::Deselect),
                     Key::OpenBracket => self.size = self.size.saturating_sub(2).max(1),
                     Key::CloseBracket => self.size = (self.size + 2).min(512),
                     _ => {}
                 }
             }
-            if self.pending.is_some() {
+            if self.pending.is_some() || self.search.open {
                 break;
             }
         }
@@ -492,11 +512,7 @@ impl Editor {
             let (rect, r) =
                 ui.allocate_exact_size(vec2(width, if mobile { 49. } else { 55. }), Sense::click());
             if r.clicked() {
-                self.tool = tool;
-                if mobile {
-                    self.inspector = false;
-                }
-                self.crop = None
+                self.run(Cmd::PickTool(tool))
             }
             let active = tool == self.tool;
             if active || r.hovered() {
@@ -744,7 +760,10 @@ impl Editor {
             self.last = None
         }
         let tex = self.texture.get_or_insert_with(|| {
-            let composite = self.panel.composite(&self.doc, self.crop);
+            let composite = self
+                .effects
+                .preview(&self.doc, self.crop)
+                .unwrap_or_else(|| self.panel.composite(&self.doc, self.crop));
             let max = ui.input(|i| i.max_texture_side as u32);
             let reduced;
             let pixels = if w.max(h) > max {
@@ -830,6 +849,10 @@ impl Editor {
             ui.horizontal(|ui| self.footer(ui, mobile));
         });
         if mobile {
+            if !self.inspector && self.effects.holding {
+                self.effects.holding = false;
+                self.texture = None;
+            }
             if self.inspector {
                 CentralPanel::default().frame(panel).show(ctx, |ui| {
                     ui.add_enabled_ui(enabled, |ui| self.controls(ui));

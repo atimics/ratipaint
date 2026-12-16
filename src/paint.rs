@@ -1,5 +1,6 @@
 use super::*;
 use ecolor::Hsva;
+use engine::Blend;
 use std::sync::Weak;
 
 type Thumb = (Weak<image::RgbaImage>, TextureHandle);
@@ -7,6 +8,15 @@ type Thumb = (Weak<image::RgbaImage>, TextureHandle);
 pub(super) struct Paint {
     hue: f32,
     thumbs: Vec<Thumb>,
+    choosing: bool,
+    rename: Option<Rename>,
+}
+
+struct Rename {
+    pixels: Weak<image::RgbaImage>,
+    index: usize,
+    name: String,
+    focus: bool,
 }
 
 fn rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
@@ -151,9 +161,112 @@ impl Paint {
 }
 
 impl Editor {
+    fn blend_choices(&mut self, ui: &mut Ui, height: f32) {
+        let i = self.doc.active;
+        let current = self.doc.layers[i].blend;
+        ui.vertical(|ui| {
+            let button_height = (height + 48.) / 4.;
+            ui.horizontal(|ui| {
+                ui.strong("Blend mode");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Back").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                        self.paint.choosing = false;
+                    }
+                });
+            });
+            let width = (ui.available_width() - 2. * ui.spacing().item_spacing.x) / 3.;
+            ui.spacing_mut().button_padding.x = 3.;
+            for row in Blend::MODES.chunks(3) {
+                ui.horizontal(|ui| {
+                    for &(mode, name) in row {
+                        if ui
+                            .add_sized(
+                                [width, button_height],
+                                Button::new(name).selected(current == mode),
+                            )
+                            .clicked()
+                        {
+                            if mode != current {
+                                self.run(Cmd::Blend(mode));
+                            }
+                            self.paint.choosing = false;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    pub(super) fn start_rename(&mut self) {
+        let index = self.doc.active;
+        let layer = &self.doc.layers[index];
+        self.paint.rename = Some(Rename {
+            pixels: Arc::downgrade(&layer.pixels),
+            index,
+            name: layer.name.clone(),
+            focus: true,
+        });
+        self.paint.choosing = false;
+    }
+
+    fn blend_row(&mut self, ui: &mut Ui) {
+        let i = self.doc.active;
+        let layer = &self.doc.layers[i];
+        if let Some(mut input) = self.paint.rename.take()
+            && i == input.index
+            && input.pixels.ptr_eq(&Arc::downgrade(&layer.pixels))
+        {
+            let mut edit = TextEdit::singleline(&mut input.name)
+                .char_limit(160)
+                .desired_width(ui.available_width() - 116.)
+                .show(ui);
+            if input.focus {
+                input.focus = false;
+                edit.response.request_focus();
+                edit.state
+                    .cursor
+                    .set_char_range(Some(text::CCursorRange::two(
+                        text::CCursor::new(0),
+                        text::CCursor::new(input.name.chars().count()),
+                    )));
+                edit.state.store(ui.ctx(), edit.response.id);
+            }
+            let name = input.name.trim();
+            if !name.is_empty()
+                && (ui.button("OK").clicked() || ui.input(|i| i.key_pressed(Key::Enter)))
+            {
+                if name != layer.name {
+                    self.edit(|d| d.layers[i].name = name.into());
+                }
+            } else if !ui.button("Cancel").clicked() && !ui.input(|i| i.key_pressed(Key::Escape)) {
+                self.paint.rename = Some(input);
+            }
+            return;
+        }
+        ui.label("Blend");
+        let label = Blend::MODES[layer.blend as usize].1;
+        let button = Button::new(label).selected(self.paint.choosing);
+        let response = ui.add_sized([ui.available_width() - 76., 26.], button);
+        let p = response.rect.right_center() - vec2(12., 1.);
+        ui.painter().add(Shape::line(
+            vec![p - vec2(4., 2.), p + vec2(0., 2.), p + vec2(4., -2.)],
+            Stroke::new(1.5, TEXT),
+        ));
+        if response.clicked() {
+            self.paint.choosing = !self.paint.choosing;
+        }
+        if ui.button("Rename").clicked() {
+            self.start_rename();
+        }
+    }
+
     pub(super) fn paint_controls(&mut self, ui: &mut Ui) {
         let height = (ui.available_height() * 0.20).clamp(70., 150.);
-        self.paint.picker(ui, &mut self.color, height);
+        if self.paint.choosing {
+            self.blend_choices(ui, height);
+        } else {
+            self.paint.picker(ui, &mut self.color, height);
+        }
         ui.separator();
         ui.horizontal(|ui| {
             ui.strong("Layers");
@@ -162,17 +275,17 @@ impl Editor {
             if engine::fits(w, h, self.doc.layers.len() + 1) {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("+ Add").clicked() {
-                        self.edit(Doc::add)
+                        self.run(Cmd::Add)
                     }
                     if ui.button("Duplicate").clicked() {
-                        self.edit(Doc::duplicate)
+                        self.run(Cmd::Duplicate)
                     }
                 });
             }
         });
         let i = self.doc.active;
         let n = self.doc.layers.len();
-        let visible = self.doc.layers[i].visible;
+        ui.horizontal(|ui| self.blend_row(ui));
         let mut opacity = self.doc.layers[i].opacity;
         ui.spacing_mut().slider_width = ui.available_width() - 106.;
         let slider = ui.add(Slider::new(&mut opacity, 0..=255).text("Opacity"));
@@ -193,17 +306,14 @@ impl Editor {
         ui.horizontal(|ui| {
             ui.spacing_mut().button_padding.x = 6.;
             if i + 1 < n && ui.button("Up").clicked() {
-                self.edit(|d| d.move_layer(true))
+                self.run(Cmd::Raise)
             }
             if i > 0 && ui.button("Down").clicked() {
-                self.edit(|d| d.move_layer(false))
+                self.run(Cmd::Lower)
             }
-            if i > 0
-                && visible
-                && self.doc.layers[i - 1].visible
-                && ui.button("Merge").on_hover_text("Merge down").clicked()
+            if self.doc.can_merge_down() && ui.button("Merge").on_hover_text("Merge down").clicked()
             {
-                self.edit(Doc::merge_down)
+                self.run(Cmd::Merge)
             }
             if n > 1 && ui.button("Delete").clicked() {
                 self.edit(Doc::remove)
@@ -215,15 +325,14 @@ impl Editor {
     fn layers(&mut self, ui: &mut Ui) {
         let n = self.doc.layers.len();
         let old = self.doc.active;
-        let step = if ui.available_height() < 210. {
-            35.
+        let room = ui.available_height();
+        let rows = if room >= 34. * n as f32 {
+            n
         } else {
-            41.
+            ((room - 32.) / 34.).max(1.) as usize
         };
-        let mut rows = (ui.available_height() / step).max(1.) as usize;
-        if n > rows {
-            rows = rows.saturating_sub(1).max(1);
-        }
+        let row_space = if rows < n { room - 32. } else { room };
+        let step = (row_space / rows as f32).clamp(31., 41.);
         let page = (n - 1 - old) / rows;
         let end = n - page * rows;
         for j in (end.saturating_sub(rows)..end).rev() {
@@ -305,7 +414,10 @@ impl Editor {
                 ink,
             );
             if row.clicked() {
-                self.doc.active = j
+                self.doc.active = j;
+                if row.double_clicked() {
+                    self.start_rename();
+                }
             }
             if toggle.clicked() {
                 self.edit(|d| d.layers[j].visible = !d.layers[j].visible)
@@ -327,4 +439,43 @@ impl Editor {
             self.panel.clear()
         }
     }
+}
+
+#[test]
+fn blend_and_rename_undo_separately() {
+    let ctx = Context::default();
+    let mut editor = Editor::new(&ctx, None);
+    editor.reset(Doc::new(3, 3), None);
+    editor.edit(|d| d.layers[1].blend = Blend::SoftLight);
+    editor.start_rename();
+    let mut frame = |events| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(260., 474.))),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                editor.controls(ui);
+                assert!(ui.min_rect().width() <= 260.5);
+            });
+        });
+    };
+    frame(vec![]);
+    frame(vec![Event::Text("Clouds".into())]);
+    frame(vec![Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    assert_eq!(editor.doc.layers[1].name, "Clouds");
+    editor.history(true);
+    assert_eq!(editor.doc.layers[1].name, "Layer 1");
+    assert_eq!(editor.doc.layers[1].blend, Blend::SoftLight);
+    editor.history(true);
+    assert_eq!(editor.doc.layers[1].blend, Blend::Normal);
+    editor.history(false);
+    assert_eq!(editor.doc.layers[1].blend, Blend::SoftLight);
 }

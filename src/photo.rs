@@ -337,6 +337,7 @@ impl Doc {
         self.layers.insert(
             index,
             Layer {
+                blend: Default::default(),
                 name: name.into(),
                 visible: true,
                 opacity,

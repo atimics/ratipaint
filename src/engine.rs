@@ -1,8 +1,99 @@
 use image::{Rgba, RgbaImage, imageops};
 use std::sync::Arc;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Blend {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    SoftLight,
+    HardLight,
+    Darken,
+    Lighten,
+    Difference,
+    Exclusion,
+    Add,
+    Subtract,
+}
+
+impl Blend {
+    pub const MODES: [(Self, &'static str); 12] = [
+        (Self::Normal, "Normal"),
+        (Self::Multiply, "Multiply"),
+        (Self::Screen, "Screen"),
+        (Self::Overlay, "Overlay"),
+        (Self::SoftLight, "Soft light"),
+        (Self::HardLight, "Hard light"),
+        (Self::Darken, "Darken"),
+        (Self::Lighten, "Lighten"),
+        (Self::Difference, "Difference"),
+        (Self::Exclusion, "Exclusion"),
+        (Self::Add, "Add"),
+        (Self::Subtract, "Subtract"),
+    ];
+
+    fn channel(self, b: f32, s: f32) -> f32 {
+        let hard = |a: f32, c: f32| {
+            if c <= 0.5 {
+                2. * a * c
+            } else {
+                1. - 2. * (1. - a) * (1. - c)
+            }
+        };
+        match self {
+            Self::Normal => s,
+            Self::Multiply => b * s,
+            Self::Screen => b + s - b * s,
+            Self::Overlay => hard(s, b),
+            Self::HardLight => hard(b, s),
+            Self::SoftLight if s <= 0.5 => b - (1. - 2. * s) * b * (1. - b),
+            Self::SoftLight => {
+                let d = if b <= 0.25 {
+                    ((16. * b - 12.) * b + 4.) * b
+                } else {
+                    b.sqrt()
+                };
+                b + (2. * s - 1.) * (d - b)
+            }
+            Self::Darken => b.min(s),
+            Self::Lighten => b.max(s),
+            Self::Difference => (b - s).abs(),
+            Self::Exclusion => b + s - 2. * b * s,
+            Self::Add => (b + s).min(1.),
+            Self::Subtract => (b - s).max(0.),
+        }
+    }
+
+    fn composite(self, dst: &mut Rgba<u8>, src: [u8; 4], opacity: u32) {
+        if src[3] == 0 {
+            return;
+        }
+        let alpha = u32::from(src[3]) * opacity;
+        if self == Self::Normal || dst[3] == 0 {
+            over(dst, src, (alpha + 127) / 255);
+            return;
+        }
+        let a = alpha as f32 / 65025.;
+        let b = f32::from(dst[3]) / 255.;
+        let overlap = a * b;
+        let out = a + b - overlap;
+        for c in 0..3 {
+            let back = f32::from(dst[c]);
+            let front = f32::from(src[c]);
+            let mixed = self.channel(back / 255., front / 255.) * 255.;
+            dst[c] = (((b - overlap) * back + (a - overlap) * front + overlap * mixed) / out)
+                .round() as u8;
+        }
+        dst[3] = (out * 255.).round() as u8;
+    }
+}
+
 #[derive(Clone)]
 pub struct Layer {
+    pub blend: Blend,
     pub name: String,
     pub visible: bool,
     pub opacity: u8,
@@ -67,8 +158,7 @@ fn flatten(layers: &[Layer], [x, y, w, h]: [u32; 4]) -> RgbaImage {
             let start = ((line * width + x) * 4) as usize;
             let bytes = &layer.pixels.as_raw()[start..start + w as usize * 4];
             for (dst, src) in row.zip(bytes.as_chunks::<4>().0) {
-                let alpha = (u32::from(src[3]) * opacity + 127) / 255;
-                over(dst, *src, alpha);
+                layer.blend.composite(dst, *src, opacity);
             }
         }
     }
@@ -80,6 +170,7 @@ impl Doc {
         assert!(fits(w, h, 2));
         let mut doc = Self {
             layers: vec![Layer {
+                blend: Blend::Normal,
                 name: "Background".into(),
                 visible: true,
                 opacity: 255,
@@ -104,7 +195,7 @@ impl Doc {
         flatten(&self.layers, rect)
     }
 
-    fn insert(&mut self, pixels: Arc<RgbaImage>, opacity: u8, visible: bool) {
+    fn insert(&mut self, pixels: Arc<RgbaImage>, opacity: u8, visible: bool, blend: Blend) {
         let name = (1..)
             .map(|n| format!("Layer {n}"))
             .find(|s| self.layers.iter().all(|l| l.name != *s))
@@ -113,6 +204,7 @@ impl Doc {
         self.layers.insert(
             self.active,
             Layer {
+                blend,
                 name,
                 visible,
                 opacity,
@@ -124,7 +216,7 @@ impl Doc {
     pub fn add(&mut self) {
         let [w, h] = self.size();
         if fits(w, h, self.layers.len() + 1) {
-            self.insert(Arc::new(RgbaImage::new(w, h)), 255, true);
+            self.insert(Arc::new(RgbaImage::new(w, h)), 255, true, Blend::Normal);
         }
     }
 
@@ -132,7 +224,7 @@ impl Doc {
         let [w, h] = self.size();
         if fits(w, h, self.layers.len() + 1) {
             let l = &self.layers[self.active];
-            self.insert(l.pixels.clone(), l.opacity, l.visible);
+            self.insert(l.pixels.clone(), l.opacity, l.visible, l.blend);
         }
     }
 
@@ -155,9 +247,17 @@ impl Doc {
         }
     }
 
+    pub fn can_merge_down(&self) -> bool {
+        let i = self.active;
+        i > 0
+            && self.layers[i - 1..=i]
+                .iter()
+                .all(|l| l.visible && (i == 1 || l.blend == Blend::Normal))
+    }
+
     pub fn merge_down(&mut self) {
         let i = self.active;
-        if i == 0 || !self.layers[i].visible || !self.layers[i - 1].visible {
+        if !self.can_merge_down() {
             return;
         }
         let [w, h] = self.size();
@@ -167,6 +267,7 @@ impl Doc {
         let base = &mut self.layers[self.active];
         base.pixels = Arc::new(pixels);
         base.opacity = 255;
+        base.blend = Blend::Normal;
     }
 
     pub fn stroke(
@@ -346,6 +447,44 @@ mod tests {
     use super::*;
     const RED: [u8; 4] = [255, 0, 0, 255];
     const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+    #[test]
+    fn transparent_blends_use_only_the_overlap() {
+        let mut doc = Doc::new(2, 2);
+        doc.active = 0;
+        doc.fill([0, 0], [255, 0, 0, 128]);
+        doc.active = 1;
+        doc.fill([0, 0], [0, 0, 255, 255]);
+        doc.layers[1].opacity = 128;
+        doc.layers[1].blend = Blend::Multiply;
+        let result = doc.composite();
+        assert_eq!(result[(0, 0)].0, [85, 0, 85, 192]);
+        assert_eq!(doc.composite_region([1, 1, 1, 1])[(0, 0)], result[(0, 0)]);
+        doc.layers[0].visible = false;
+        assert_eq!(doc.composite()[(0, 0)].0, [0, 0, 255, 128]);
+        doc.layers[0].visible = true;
+        doc.duplicate();
+        assert_eq!(doc.layers[2].blend, Blend::Multiply);
+        assert!(!doc.can_merge_down());
+        doc.merge_down();
+        assert_eq!(doc.layers.len(), 3);
+        doc.remove();
+        assert!(doc.can_merge_down());
+        doc.merge_down();
+        assert_eq!(doc.composite(), result);
+        assert_eq!(doc.layers[0].blend, Blend::Normal);
+    }
+
+    #[test]
+    fn blend_channels_and_ids() {
+        let expected = [204, 51, 217, 102, 102, 179, 64, 204, 140, 166, 255, 0];
+        for (id, ((mode, _), v)) in Blend::MODES.into_iter().zip(expected).enumerate() {
+            assert_eq!(mode as usize, id);
+            let mut dest = Rgba([64, 64, 64, 255]);
+            mode.composite(&mut dest, [204, 204, 204, 255], 255);
+            assert_eq!(dest.0, [v, v, v, 255], "{mode:?}");
+        }
+    }
 
     #[test]
     fn region_matches_composite_crop() {

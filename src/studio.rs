@@ -2,7 +2,7 @@ use super::*;
 use image::{RgbaImage, imageops};
 
 #[derive(Default, PartialEq, Clone, Copy)]
-enum Tab {
+pub(super) enum Tab {
     #[default]
     Paint,
     Photo,
@@ -13,9 +13,10 @@ enum Tab {
 }
 
 pub(super) struct Inspector {
-    tab: Tab,
+    pub(super) tab: Tab,
+    pub(crate) effects: bool,
     tone: [i32; 5],
-    tolerance: u8,
+    pub(super) tolerance: u8,
     preview: bool,
     palette: Vec<[u8; 3]>,
     last_look: Option<u64>,
@@ -26,6 +27,7 @@ impl Default for Inspector {
     fn default() -> Self {
         Self {
             tab: Tab::Paint,
+            effects: false,
             tone: [0; 5],
             tolerance: 30,
             preview: false,
@@ -45,7 +47,7 @@ fn tune(doc: &mut Doc, [light, contrast, saturation, warmth, detail]: [i32; 5]) 
     }
 }
 
-fn selected(doc: &mut Doc, rect: Option<[u32; 4]>, change: impl FnOnce(&mut Doc)) {
+pub(crate) fn selected(doc: &mut Doc, rect: Option<[u32; 4]>, change: impl FnOnce(&mut Doc)) {
     let Some(area) = rect else { return change(doc) };
     let mut layer = doc.layers[doc.active].clone();
     layer.pixels = doc.extract(area).into();
@@ -64,9 +66,6 @@ fn selected(doc: &mut Doc, rect: Option<[u32; 4]>, change: impl FnOnce(&mut Doc)
 }
 
 impl Inspector {
-    pub(super) fn paint_tab(&mut self) {
-        self.tab = Tab::Paint;
-    }
     pub(super) fn clear(&mut self) {
         self.tone = [0; 5];
         self.preview = false;
@@ -101,7 +100,7 @@ impl Editor {
             for (tab, name) in tabs {
                 let (rect, response) = ui.allocate_exact_size(vec2(w, 31.), Sense::click());
                 if response.clicked() {
-                    self.panel.tab = tab
+                    self.run(Cmd::Panel(tab))
                 }
                 let active = self.panel.tab == tab;
                 let ink = if active {
@@ -133,22 +132,33 @@ impl Editor {
         ui.separator();
         ui.push_id(self.panel.tab as u8, |ui| {
             let mut preview = false;
-            match self.panel.tab {
-                Tab::Paint => {
-                    ui.spacing_mut().item_spacing.y = 5.;
-                    self.paint_controls(ui)
+            let fx = self.panel.effects && self.panel.tab == Tab::Photo && !self.search.open;
+            if self.effects.holding && !fx {
+                self.effects.holding = false;
+                self.texture = None;
+            }
+            if self.search.open {
+                self.search_controls(ui)
+            } else if fx {
+                self.effects_controls(ui)
+            } else {
+                match self.panel.tab {
+                    Tab::Paint => {
+                        ui.spacing_mut().item_spacing.y = 5.;
+                        self.paint_controls(ui)
+                    }
+                    Tab::Photo => preview = self.photo_controls(ui),
+                    Tab::Design => {
+                        ui.strong("Text, frames & layout");
+                        self.design_controls(ui)
+                    }
+                    Tab::Batch => {
+                        ui.strong("Export sizes");
+                        self.batch_controls(ui)
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    Tab::Ai => self.ai_controls(ui),
                 }
-                Tab::Photo => preview = self.photo_controls(ui),
-                Tab::Design => {
-                    ui.strong("Text, frames & layout");
-                    self.design_controls(ui)
-                }
-                Tab::Batch => {
-                    ui.strong("Export sizes");
-                    self.batch_controls(ui)
-                }
-                #[cfg(target_arch = "wasm32")]
-                Tab::Ai => self.ai_controls(ui),
             }
             if preview != self.panel.preview {
                 self.panel.preview = preview;
@@ -182,6 +192,9 @@ impl Editor {
                     self.panel.more = !self.panel.more
                 }
             }
+            if ui.button("Effects").clicked() {
+                self.panel.effects = true;
+            }
             ui.add(Label::new(RichText::new(name).strong().color(ACCENT)).truncate());
         });
         if !layer.visible || layer.opacity == 0 {
@@ -209,7 +222,7 @@ impl Editor {
         if self.crop.is_some() {
             ui.horizontal(|ui| {
                 if ui.button("Enhance selection").clicked() {
-                    self.apply_photo(Doc::enhance)
+                    self.run(Cmd::Enhance)
                 }
                 if ui.button("Deselect").clicked() {
                     self.crop = None
@@ -225,7 +238,7 @@ impl Editor {
         preview
     }
 
-    fn apply_photo(&mut self, change: impl FnOnce(&mut Doc)) {
+    pub(super) fn apply_photo(&mut self, change: impl FnOnce(&mut Doc)) {
         let rect = self.crop;
         self.edit(|d| selected(d, rect, change));
         self.crop = rect;
@@ -240,8 +253,7 @@ impl Editor {
                 .on_hover_text("Clear similar colors from the edges")
                 .clicked()
             {
-                let t = self.panel.tolerance;
-                self.try_edit(|d| d.cutout(t), "No edge background found");
+                self.run(Cmd::Cutout)
             }
             ui.label("Tolerance");
             ui.add(DragValue::new(&mut self.panel.tolerance).range(0..=160));
@@ -253,23 +265,22 @@ impl Editor {
                 let (chip, _) = ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
                 ui.painter()
                     .rect_filled(chip, 4., Color32::from_rgb(r, g, b));
-                let color = self.color;
                 if ui
                     .button("Outline")
                     .on_hover_text("Outline in paint color")
                     .clicked()
                 {
-                    self.edit(|d| d.outline(8, color))
+                    self.run(Cmd::Outline)
                 }
                 if ui
                     .button("Backdrop")
                     .on_hover_text("Solid paint color")
                     .clicked()
                 {
-                    self.edit(|d| d.backdrop(color))
+                    self.run(Cmd::Backdrop)
                 }
                 if ui.button("Shadow").clicked() {
-                    self.edit(|d| d.shadow(8, 8, 128))
+                    self.run(Cmd::Shadow)
                 }
             });
         } else {
@@ -283,7 +294,7 @@ impl Editor {
                 .on_hover_text("Auto contrast and color")
                 .clicked()
             {
-                self.edit(Doc::enhance)
+                self.run(Cmd::Enhance)
             }
             if engine::fits(w * 2, h * 2, count) {
                 ui.label("Upscale");

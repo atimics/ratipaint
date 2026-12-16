@@ -28,6 +28,7 @@ impl Doc {
             return false;
         }
         let mut layer = Layer {
+            blend: Default::default(),
             name,
             pixels: pixels.into(),
             visible: true,

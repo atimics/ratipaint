@@ -272,6 +272,7 @@ impl Design {
             out.layers.insert(
                 out.active,
                 Layer {
+                    blend: Default::default(),
                     name,
                     pixels: pixels.into(),
                     visible: true,

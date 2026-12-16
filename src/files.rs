@@ -1,4 +1,4 @@
-use crate::engine::{Doc, Layer, fits};
+use crate::engine::{Blend, Doc, Layer, fits};
 use image::{
     DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage,
     codecs::jpeg::JpegEncoder,
@@ -17,6 +17,8 @@ use std::{
 
 type FileResult<T> = Result<T, Box<dyn std::error::Error>>;
 const MAGIC: &[u8; 8] = b"RPAINT\0\x01";
+
+const BLENDS: &[u8; 8] = b"RPAINT\0\x02";
 
 fn extension(path: &Path) -> String {
     path.extension()
@@ -76,6 +78,7 @@ fn read_file(path: &Path, reader: impl BufRead + Seek, len: u64, limit: u32) -> 
     Ok(Doc {
         active: 0,
         layers: vec![Layer {
+            blend: Blend::Normal,
             visible: true,
             name: path
                 .file_stem()
@@ -102,9 +105,11 @@ fn bytes<const N: usize>(input: &mut impl Read) -> std::io::Result<[u8; N]> {
 }
 
 fn read_project(mut input: impl Read, limit: u32) -> FileResult<Doc> {
-    if &bytes(&mut input)? != MAGIC {
-        return Err("Invalid or unsupported RatiPaint project".into());
-    }
+    let has_modes = match &bytes(&mut input)? {
+        MAGIC => false,
+        BLENDS => true,
+        _ => return Err("Invalid or unsupported RatiPaint project".into()),
+    };
     let w = u32::from_le_bytes(bytes(&mut input)?);
     let h = u32::from_le_bytes(bytes(&mut input)?);
     let [count, active] = bytes(&mut input)?.map(usize::from);
@@ -114,6 +119,15 @@ fn read_project(mut input: impl Read, limit: u32) -> FileResult<Doc> {
     let mut layers = Vec::with_capacity(count);
     for _ in 0..count {
         let [visible, opacity] = bytes(&mut input)?;
+        let blend = if has_modes {
+            let [code] = bytes(&mut input)?;
+            Blend::MODES
+                .get(usize::from(code))
+                .ok_or("Unsupported layer blend mode")?
+                .0
+        } else {
+            Blend::Normal
+        };
         let mut name = vec![0; u16::from_le_bytes(bytes(&mut input)?) as usize];
         input.read_exact(&mut name)?;
         let len = u32::from_le_bytes(bytes(&mut input)?);
@@ -134,6 +148,7 @@ fn read_project(mut input: impl Read, limit: u32) -> FileResult<Doc> {
         let mut pixels = RgbaImage::new(w, h);
         decoder.read_image(&mut pixels)?;
         layers.push(Layer {
+            blend,
             name: String::from_utf8(name)?,
             visible: visible == 1,
             opacity,
@@ -148,7 +163,8 @@ fn read_project(mut input: impl Read, limit: u32) -> FileResult<Doc> {
 
 fn write_project(doc: &Doc, out: &mut (impl Write + Seek)) -> FileResult<()> {
     let [w, h] = doc.size();
-    out.write_all(MAGIC)?;
+    let has_modes = doc.layers.iter().any(|l| l.blend != Blend::Normal);
+    out.write_all(if has_modes { BLENDS } else { MAGIC })?;
     out.write_all(&w.to_le_bytes())?;
     out.write_all(&h.to_le_bytes())?;
     out.write_all(&[doc.layers.len() as u8, doc.active as u8])?;
@@ -157,6 +173,9 @@ fn write_project(doc: &Doc, out: &mut (impl Write + Seek)) -> FileResult<()> {
             return Err("Layer size differs from canvas".into());
         }
         out.write_all(&[u8::from(layer.visible), layer.opacity])?;
+        if has_modes {
+            out.write_all(&[layer.blend as u8])?;
+        }
         out.write_all(&u16::try_from(layer.name.len())?.to_le_bytes())?;
         out.write_all(layer.name.as_bytes())?;
         let offset = out.stream_position()?;
@@ -263,6 +282,7 @@ mod tests {
 
     fn example() -> Doc {
         let layer = Layer {
+            blend: Blend::Normal,
             name: "Ink 水".into(),
             visible: true,
             opacity: 255,
@@ -276,6 +296,28 @@ mod tests {
             active: 1,
             layers: vec![layer, top],
         }
+    }
+
+    #[test]
+    fn project_versions_blends_and_flat_export() {
+        let path = Path::new("ink.rpaint");
+        let mut doc = Doc::new(4, 4);
+        let old = encode_bytes(&doc, "rpaint").unwrap();
+        assert!(old.starts_with(MAGIC));
+        assert_eq!(decode(path, &old).unwrap().layers[1].blend, Blend::Normal);
+        doc.fill([1, 1], [221, 81, 33, 255]);
+        doc.layers[1].blend = Blend::Difference;
+        doc.layers[1].name = "Orange".into();
+        let mut data = encode_bytes(&doc, "rpaint").unwrap();
+        assert!(data.starts_with(BLENDS));
+        let next = decode(path, &data).unwrap();
+        assert_eq!(next.layers[1].blend, Blend::Difference);
+        assert_eq!(next.layers[1].name, "Orange");
+        assert_eq!(next.composite(), doc.composite());
+        let flat = decode(Path::new("flat.png"), &encode_bytes(&next, "png").unwrap()).unwrap();
+        assert_eq!(flat.composite()[(1, 1)].0, [34, 174, 222, 255]);
+        data[20] = 255;
+        assert!(decode(path, &data).is_err());
     }
 
     #[test]

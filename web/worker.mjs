@@ -31,7 +31,7 @@ export default {
       headers: {
         "Content-Type": type,
         "X-Content-Type-Options": "nosniff",
-        "Cache-Control": versioned ? "public, max-age=31536000, immutable" : "no-cache",
+        "Cache-Control": versioned ? "public, max-age=31536000, immutable" : "no-cache, no-transform",
       },
     });
   },
