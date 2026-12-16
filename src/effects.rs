@@ -196,7 +196,26 @@ pub(crate) struct Effects {
     pub(crate) holding: bool,
 }
 
+pub(super) fn names() -> impl Iterator<Item = &'static str> {
+    REGISTRY.iter().map(|effect| effect.name)
+}
+
 impl Effects {
+    pub(super) fn can_add(&self) -> bool {
+        self.steps.len() < MAX_STEPS
+    }
+
+    pub(super) fn add(&mut self, index: usize) {
+        if self.can_add()
+            && let Some(effect) = REGISTRY.get(index)
+        {
+            self.steps.push(Step {
+                effect,
+                value: effect.initial,
+            });
+        }
+    }
+
     fn recipe(&self) -> String {
         self.steps.iter().fold("RP1".to_owned(), |s, step| {
             format!("{s} {}={}", step.effect.name, step.value)
@@ -232,22 +251,19 @@ impl Effects {
 
     fn add_controls(&mut self, ui: &mut Ui) {
         if self.steps.len() == MAX_STEPS {
-            ui.weak("Six effects · remove one to add another");
+            ui.colored_label(MUTED, "Six effects · remove one to add another");
             return;
         }
         ui.strong("Add effect");
         let width = (ui.available_width() - ui.spacing().item_spacing.x * 2.) / 3.;
-        for group in REGISTRY.chunks(3) {
+        for (row, group) in REGISTRY.chunks(3).enumerate() {
             ui.horizontal(|ui| {
-                for effect in group {
+                for (column, effect) in group.iter().enumerate() {
                     if ui
                         .add_sized([width, 23.], Button::new(effect.name))
                         .clicked()
                     {
-                        self.steps.push(Step {
-                            effect,
-                            value: effect.initial,
-                        });
+                        self.add(row * 3 + column);
                     }
                 }
             });

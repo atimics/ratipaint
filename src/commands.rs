@@ -30,6 +30,9 @@ pub(super) enum Cmd {
     PickTool(Tool),
     Panel(Tab),
     Effects,
+    Filter(usize),
+    Blend(engine::Blend),
+    Rename,
     Add,
     Duplicate,
     Raise,
@@ -53,11 +56,7 @@ const ITEMS: &[(Cmd, &str, &str)] = &[
         "Photo adjustments",
         "light contrast color saturation warmth detail",
     ),
-    (
-        Effects,
-        "Effects",
-        "filters stylize posterize pixelate halftone threshold edges emboss recipe",
-    ),
+    (Effects, "Effects", "filters stylize recipe presets"),
     (
         Panel(Tab::Design),
         "Design",
@@ -80,6 +79,7 @@ const ITEMS: &[(Cmd, &str, &str)] = &[
     (Outline, "Outline subject", "stroke"),
     (Shadow, "Drop shadow", "effect"),
     (Backdrop, "Add backdrop", "background color"),
+    (Rename, "Rename layer", "title"),
     (Add, "New layer", "add transparent"),
     (Duplicate, "Duplicate layer", "copy"),
     (Visibility, "Toggle layer visibility", "hide show"),
@@ -120,6 +120,12 @@ fn matches(editor: &Editor, query: &str) -> Vec<(Cmd, &'static str)> {
                 },
             )
         }))
+        .chain(
+            effects::names()
+                .enumerate()
+                .map(|(i, label)| (Filter(i), label, "effect recipe filter")),
+        )
+        .chain(engine::Blend::MODES.map(|(mode, name)| (Blend(mode), name, "layer blend mode")))
         .filter(|(cmd, _, _)| editor.available(*cmd))
         .filter_map(|(cmd, label, hints)| {
             let title = label.to_lowercase();
@@ -152,7 +158,9 @@ impl Editor {
             Paste => add && self.has_copy(),
             Raise => i + 1 < n,
             Lower => i > 0,
-            Merge => i > 0 && d.layers[i].visible && d.layers[i - 1].visible,
+            Merge => d.can_merge_down(),
+            Filter(_) => shown && self.effects.can_add(),
+            Blend(mode) => d.layers[i].blend != mode,
             Deselect | Crop => self.crop.is_some(),
             Heal => shown && self.crop.is_some(),
             Outline | Shadow | Backdrop => shown && add,
@@ -219,6 +227,15 @@ impl Editor {
                 };
                 self.panel.effects = cmd == Effects;
                 self.inspector = true;
+            }
+            Filter(index) => {
+                self.effects.add(index);
+                self.run(Effects);
+            }
+            Blend(mode) => self.edit(|d| d.layers[d.active].blend = mode),
+            Rename => {
+                self.run(Panel(Tab::Paint));
+                self.start_rename();
             }
             Add => self.edit(Doc::add),
             Duplicate => self.edit(Doc::duplicate),
@@ -373,7 +390,13 @@ fn registry_matches_aliases_and_guards() {
     let mut app = Editor::new(&Context::default(), None);
     app.reset(Doc::new(9, 7), None);
     assert!(matches(&app, "eyedropper")[0].0 == PickTool(Tool::Pick));
-    assert!(matches(&app, "HALFtone")[0].0 == Effects);
+    assert!(matches!(matches(&app, "HALFtone")[0].0, Filter(_)));
+    for (i, name) in effects::names().enumerate() {
+        assert!(matches(&app, name).iter().any(|(cmd, _)| *cmd == Filter(i)));
+    }
+    app.run(Blend(engine::Blend::Screen));
+    assert!(!app.available(Blend(engine::Blend::Screen)));
+    app.run(Undo);
     assert!(matches(&app, "heal").is_empty());
     app.crop = Some([0, 0, 2, 2]);
     assert!(matches(&app, "heal")[0].0 == Heal);

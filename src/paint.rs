@@ -187,7 +187,7 @@ impl Editor {
                             .clicked()
                         {
                             if mode != current {
-                                self.edit(|d| d.layers[i].blend = mode);
+                                self.run(Cmd::Blend(mode));
                             }
                             self.paint.choosing = false;
                         }
@@ -197,7 +197,7 @@ impl Editor {
         });
     }
 
-    fn start_rename(&mut self) {
+    pub(super) fn start_rename(&mut self) {
         let index = self.doc.active;
         let layer = &self.doc.layers[index];
         self.paint.rename = Some(Rename {
@@ -275,10 +275,10 @@ impl Editor {
             if engine::fits(w, h, self.doc.layers.len() + 1) {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("+ Add").clicked() {
-                        self.edit(Doc::add)
+                        self.run(Cmd::Add)
                     }
                     if ui.button("Duplicate").clicked() {
-                        self.edit(Doc::duplicate)
+                        self.run(Cmd::Duplicate)
                     }
                 });
             }
@@ -306,14 +306,14 @@ impl Editor {
         ui.horizontal(|ui| {
             ui.spacing_mut().button_padding.x = 6.;
             if i + 1 < n && ui.button("Up").clicked() {
-                self.edit(|d| d.move_layer(true))
+                self.run(Cmd::Raise)
             }
             if i > 0 && ui.button("Down").clicked() {
-                self.edit(|d| d.move_layer(false))
+                self.run(Cmd::Lower)
             }
             if self.doc.can_merge_down() && ui.button("Merge").on_hover_text("Merge down").clicked()
             {
-                self.edit(Doc::merge_down)
+                self.run(Cmd::Merge)
             }
             if n > 1 && ui.button("Delete").clicked() {
                 self.edit(Doc::remove)
@@ -325,15 +325,14 @@ impl Editor {
     fn layers(&mut self, ui: &mut Ui) {
         let n = self.doc.layers.len();
         let old = self.doc.active;
-        let step = if ui.available_height() < 210. {
-            35.
+        let room = ui.available_height();
+        let rows = if room >= 34. * n as f32 {
+            n
         } else {
-            41.
+            ((room - 32.) / 34.).max(1.) as usize
         };
-        let mut rows = (ui.available_height() / step).max(1.) as usize;
-        if n > rows {
-            rows = rows.saturating_sub(1).max(1);
-        }
+        let row_space = if rows < n { room - 32. } else { room };
+        let step = (row_space / rows as f32).clamp(31., 41.);
         let page = (n - 1 - old) / rows;
         let end = n - page * rows;
         for j in (end.saturating_sub(rows)..end).rev() {
