@@ -18,5 +18,5 @@ app:
 .PHONY: web
 web:
 	CARGO_PROFILE_RELEASE_STRIP=debuginfo cargo build --release --locked --target wasm32-unknown-unknown
-	wasm-bindgen --target web --no-typescript --out-dir target/site --out-name ratipaint target/build/wasm32-unknown-unknown/release/ratipaint.wasm
+	wasm-bindgen --target web --no-typescript --remove-name-section --remove-producers-section --out-dir target/site --out-name ratipaint target/build/wasm32-unknown-unknown/release/ratipaint.wasm
 	cp web/index.html target/site/
