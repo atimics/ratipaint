@@ -40,22 +40,36 @@ fn over(dst: &mut Rgba<u8>, src: [u8; 4], alpha: u32) {
     dst[3] = ((total + 127) / 255) as u8;
 }
 
-fn flatten(layers: &[Layer]) -> RgbaImage {
+fn flatten(layers: &[Layer], [x, y, w, h]: [u32; 4]) -> RgbaImage {
+    let (width, height) = layers[0].pixels.dimensions();
+    let w = w.min(width.saturating_sub(x));
+    let h = h.min(height.saturating_sub(y));
+    if w == 0 || h == 0 {
+        return RgbaImage::new(0, 0);
+    }
     let mut shown = layers
         .iter()
         .filter(|l| l.visible && l.opacity > 0)
         .peekable();
     let mut image = if shown.peek().is_some_and(|l| l.opacity == 255) {
-        (*shown.next().unwrap().pixels).clone()
+        let base = &*shown.next().unwrap().pixels;
+        if (width, height) == (w, h) {
+            base.clone()
+        } else {
+            imageops::crop_imm(base, x, y, w, h).to_image()
+        }
     } else {
-        let (w, h) = layers[0].pixels.dimensions();
         RgbaImage::new(w, h)
     };
     for layer in shown {
         let opacity = u32::from(layer.opacity);
-        for (dst, src) in image.pixels_mut().zip(layer.pixels.pixels()) {
-            let alpha = (u32::from(src[3]) * opacity + 127) / 255;
-            over(dst, src.0, alpha);
+        for (row, line) in image.rows_mut().zip(y..y + h) {
+            let start = ((line * width + x) * 4) as usize;
+            let bytes = &layer.pixels.as_raw()[start..start + w as usize * 4];
+            for (dst, src) in row.zip(bytes.as_chunks::<4>().0) {
+                let alpha = (u32::from(src[3]) * opacity + 127) / 255;
+                over(dst, *src, alpha);
+            }
         }
     }
     image
@@ -82,7 +96,12 @@ impl Doc {
     }
 
     pub fn composite(&self) -> RgbaImage {
-        flatten(&self.layers)
+        let [w, h] = self.size();
+        self.composite_region([0, 0, w, h])
+    }
+
+    pub fn composite_region(&self, rect: [u32; 4]) -> RgbaImage {
+        flatten(&self.layers, rect)
     }
 
     fn insert(&mut self, pixels: Arc<RgbaImage>, opacity: u8, visible: bool) {
@@ -141,7 +160,8 @@ impl Doc {
         if i == 0 || !self.layers[i].visible || !self.layers[i - 1].visible {
             return;
         }
-        let pixels = flatten(&self.layers[i - 1..=i]);
+        let [w, h] = self.size();
+        let pixels = flatten(&self.layers[i - 1..=i], [0, 0, w, h]);
         self.layers.remove(i);
         self.active -= 1;
         let base = &mut self.layers[self.active];
@@ -326,6 +346,20 @@ mod tests {
     use super::*;
     const RED: [u8; 4] = [255, 0, 0, 255];
     const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+    #[test]
+    fn region_matches_composite_crop() {
+        let mut doc = Doc::new(17, 12);
+        doc.stroke([0, 0], [16, 11], 3, BLUE, false);
+        doc.layers[1].opacity = 145;
+        for opacity in [255, 128, 0] {
+            doc.layers[0].opacity = opacity;
+            let all = doc.composite();
+            let expected = imageops::crop_imm(&all, 3, 2, 8, 5).to_image();
+            assert_eq!(doc.composite_region([3, 2, 8, 5]), expected);
+        }
+        assert_eq!(doc.composite_region([16, 11, 5, 6]).dimensions(), (1, 1));
+    }
 
     #[test]
     fn combine_opacities_before_merging() {
