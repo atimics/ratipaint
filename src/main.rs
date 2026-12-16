@@ -27,6 +27,10 @@ fn main() -> eframe::Result {
 
 const ACCENT: Color32 = Color32::from_rgb(107, 228, 200);
 const PANEL: Color32 = Color32::from_rgb(32, 35, 43);
+const SAMPLING: TextureOptions = TextureOptions {
+    minification: TextureFilter::Linear,
+    ..TextureOptions::NEAREST
+};
 const BG: Color32 = Color32::from_rgb(19, 21, 27);
 
 #[derive(PartialEq, Clone, Copy)]
@@ -78,7 +82,7 @@ struct Editor {
     pan: Vec2,
     texture: Option<TextureHandle>,
     checker: TextureHandle,
-    composite: image::RgbaImage,
+    fit: bool,
 }
 
 impl Editor {
@@ -91,6 +95,7 @@ impl Editor {
         style.spacing.button_padding = vec2(9., 5.);
         style.spacing.interact_size = vec2(30., 26.);
         style.visuals.panel_fill = PANEL;
+        style.visuals.widgets.noninteractive.fg_stroke.color = Color32::from_gray(202);
         style.visuals.extreme_bg_color = BG;
         style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(49, 54, 66);
         style.visuals.widgets.inactive.fg_stroke.color = Color32::from_gray(222);
@@ -123,7 +128,7 @@ impl Editor {
                 ColorImage::from_gray([2, 2], &[178, 207, 207, 178]),
                 TextureOptions::NEAREST_REPEAT,
             ),
-            composite: Default::default(),
+            fit: true,
         };
         if let Some(p) = path {
             app.open(p)
@@ -248,11 +253,12 @@ impl Editor {
             .unwrap_or_default()
             .to_string_lossy()
             .to_ascii_lowercase();
-        if if export {
+        let invalid = if export {
             !matches!(&*suffix, "png" | "jpeg" | "jpg")
         } else {
             suffix != "rpaint"
-        } {
+        };
+        if invalid {
             self.status = if export {
                 "Use .png or .jpg"
             } else {
@@ -620,13 +626,17 @@ impl Editor {
             ui.data_mut(|d| d.remove::<bool>(slider.id));
         }
         ui.horizontal(|ui| {
-            if i + 1 < n && ui.button("↑").clicked() {
+            ui.spacing_mut().button_padding.x = 7.;
+            if i + 1 < n && ui.button("Up").clicked() {
                 self.edit(|d| d.move_layer(true))
             }
-            if i > 0 && ui.button("↓").clicked() {
+            if i > 0 && ui.button("Down").clicked() {
                 self.edit(|d| d.move_layer(false))
             }
-            if i > 0 && visible && self.doc.layers[i - 1].visible && ui.button("Merge ↓").clicked()
+            if i > 0
+                && visible
+                && self.doc.layers[i - 1].visible
+                && ui.button("Merge").on_hover_text("Merge down").clicked()
             {
                 self.edit(Doc::merge_down)
             }
@@ -686,11 +696,12 @@ impl Editor {
         let [w, h] = self.doc.size();
         match self.tool {
             Pick => {
-                if let Some(pixel) = self.composite.get_pixel_checked(at[0] as u32, at[1] as u32) {
-                    let [r, g, b, _] = pixel.0;
-                    self.color = [r, g, b];
-                    self.tool = Brush;
-                }
+                let pixel = self
+                    .doc
+                    .composite_region([at[0] as u32, at[1] as u32, 1, 1])[(0, 0)];
+                let [r, g, b, _] = pixel.0;
+                self.color = [r, g, b];
+                self.tool = Brush;
             }
             Crop => {
                 let [x, y] = *self.last.get_or_insert(at);
@@ -708,20 +719,43 @@ impl Editor {
             Fill => self.edit(|d| d.fill(at, color)),
             Brush | Eraser => {
                 if start {
-                    self.checkpoint()
+                    let old = self.texture.take();
+                    self.checkpoint();
+                    self.texture = old;
                 }
                 if self.last != Some(at) {
-                    self.doc.stroke(
-                        self.last.unwrap_or(at),
-                        at,
-                        self.size,
-                        color,
-                        self.tool == Eraser,
-                    );
-                    self.texture = None;
+                    let from = self.last.unwrap_or(at);
+                    self.doc
+                        .stroke(from, at, self.size, color, self.tool == Eraser);
+                    self.refresh_stroke(from, at);
                     self.last = Some(at);
                 }
             }
+        }
+    }
+
+    fn refresh_stroke(&mut self, from: [i32; 2], to: [i32; 2]) {
+        let Some(texture) = &mut self.texture else {
+            return;
+        };
+        let size = self.doc.size();
+        if texture.size() != size.map(|v| v as usize) {
+            self.texture = None;
+            return;
+        }
+        let radius = self.size as i32 / 2 + 1;
+        let bounds = |i: usize| {
+            let limit = size[i] as i32;
+            let start = (from[i].min(to[i]) - radius).clamp(0, limit);
+            let end = (from[i].max(to[i]) + radius + 1).clamp(0, limit);
+            (start as u32, (end - start) as u32)
+        };
+        let (x, w) = bounds(0);
+        let (y, h) = bounds(1);
+        if w > 0 && h > 0 {
+            let pixels = self.doc.composite_region([x, y, w, h]);
+            let bitmap = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &pixels);
+            texture.set_partial([x as usize, y as usize], bitmap, SAMPLING)
         }
     }
 
@@ -729,17 +763,25 @@ impl Editor {
         let (area, res) = ui.allocate_exact_size(ui.available_size(), Sense::drag());
         let [w, h] = self.doc.size();
         let size = vec2(w as f32, h as f32);
-        if self.zoom == 0. {
-            self.zoom = ((area.size() - Vec2::splat(48.)) / size)
+        if area.width() <= 50. || area.height() <= 50. {
+            self.last = None;
+            return;
+        }
+        if self.zoom == 0. || self.fit {
+            let fit = ((area.size() - Vec2::splat(48.)) / size)
                 .min_elem()
-                .min(32.);
+                .clamp(0.001, 32.);
+            if self.zoom != fit {
+                ui.ctx().request_repaint()
+            }
+            self.zoom = fit;
+            self.fit = true;
             self.pan = Vec2::ZERO;
-            ui.ctx().request_repaint()
         }
         let center = area.center();
         let (p, space, delta, factor, pressed, down, middle) = ui.input(|i| {
             (
-                i.pointer.interact_pos().unwrap_or(Pos2::ZERO),
+                i.pointer.latest_pos(),
                 i.key_down(Key::Space),
                 i.pointer.delta(),
                 i.zoom_delta() * (i.smooth_scroll_delta.y / 300.).exp(),
@@ -748,14 +790,20 @@ impl Editor {
                 i.pointer.middle_down(),
             )
         });
-        let hover = res.hovered() && self.pending.is_none();
+        let hover = res.hovered() && self.pending.is_none() && p.is_some();
+        if p.is_none() {
+            self.last = None
+        }
+        let p = p.unwrap_or(center);
         let pan = space || self.tool == Pan || middle;
         if hover && factor != 1. {
+            self.fit = false;
             let old = self.zoom;
             self.zoom = (old * factor).clamp(0.01, 64.);
             self.pan += (p - center - self.pan) * (1. - self.zoom / old)
         }
         if pan && ((res.dragged() && !pressed) || (middle && hover)) {
+            self.fit = false;
             self.pan += delta
         }
         let limit = (area.size() + size * self.zoom) * 0.5 - Vec2::splat(25.);
@@ -781,27 +829,20 @@ impl Editor {
             self.last = None
         }
         let tex = self.texture.get_or_insert_with(|| {
-            self.composite = self.doc.composite();
+            let composite = self.doc.composite();
             let max = ui.input(|i| i.max_texture_side as u32);
             let reduced;
             let pixels = if w.max(h) > max {
-                reduced = image::imageops::thumbnail(&self.composite, w.min(max), h.min(max));
+                reduced = image::imageops::thumbnail(&composite, w.min(max), h.min(max));
                 &reduced
             } else {
-                &self.composite
+                &composite
             };
             let bitmap = ColorImage::from_rgba_unmultiplied(
                 [pixels.width() as usize, pixels.height() as usize],
                 pixels,
             );
-            ui.ctx().load_texture(
-                "canvas",
-                bitmap,
-                TextureOptions {
-                    minification: TextureFilter::Linear,
-                    ..TextureOptions::NEAREST
-                },
-            )
+            ui.ctx().load_texture("canvas", bitmap, SAMPLING)
         });
         let painter = ui.painter_at(area);
         painter.rect_filled(rect.expand(2.), 1., Color32::BLACK);
@@ -849,6 +890,7 @@ impl Editor {
                     self.zoom = 0.
                 }
                 if ui.button("100%").clicked() {
+                    self.fit = false;
                     self.zoom = 1.;
                     self.pan = Vec2::ZERO
                 }
@@ -897,4 +939,82 @@ impl eframe::App for Editor {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.frame(ctx)
     }
+}
+
+#[test]
+fn stroke_undo_redo_and_replacement_guard() {
+    let ctx = Context::default();
+    let mut app = Editor::new(&ctx, None);
+    app.reset(Doc::new(100, 80), None);
+    let start = pos2(470., 380.);
+    let end = pos2(585., 380.);
+    let mouse = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let frame = |app: &mut Editor, events| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 780.))),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.frame(ctx))
+    };
+    frame(&mut app, vec![]);
+    frame(
+        &mut app,
+        vec![Event::PointerMoved(start), mouse(start, true)],
+    );
+    let drag = frame(&mut app, vec![Event::PointerMoved(end)]);
+    assert!(
+        drag.textures_delta
+            .set
+            .iter()
+            .any(|(id, d)| *id == app.texture.as_ref().unwrap().id() && d.pos.is_some())
+    );
+    frame(&mut app, vec![mouse(end, false)]);
+    assert_eq!(app.undo.len(), 1);
+    let painted = app.doc.composite();
+    assert_eq!(painted[(50, 40)].0, [29, 33, 44, 255]);
+    app.history(true);
+    assert_eq!(app.doc.composite()[(50, 40)].0, [255; 4]);
+    assert_eq!(app.saved, app.rev);
+    app.history(false);
+    assert_eq!(app.doc.composite(), painted);
+    app.request(Action::Open(PathBuf::new()));
+    assert!(matches!(app.pending, Some(Action::Open(_))));
+    let mut input = RawInput::default();
+    input
+        .viewports
+        .get_mut(&ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(ViewportEvent::Close);
+    let close = ctx.run(input, |ctx| app.frame(ctx));
+    assert!(
+        close.viewport_output[&ViewportId::ROOT]
+            .commands
+            .iter()
+            .any(|c| matches!(c, ViewportCommand::CancelClose))
+    );
+    frame(
+        &mut app,
+        vec![Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(app.pending.is_none());
+    assert_ne!(app.saved, app.rev);
+    assert_eq!(app.doc.composite(), painted);
+    frame(&mut app, vec![Event::PointerMoved(end), mouse(end, true)]);
+    let before = app.doc.composite();
+    frame(&mut app, vec![Event::PointerGone]);
+    assert!(app.last.is_none());
+    assert_eq!(app.doc.composite(), before);
 }
