@@ -64,6 +64,9 @@ fn selected(doc: &mut Doc, rect: Option<[u32; 4]>, change: impl FnOnce(&mut Doc)
 }
 
 impl Inspector {
+    pub(super) fn paint_tab(&mut self) {
+        self.tab = Tab::Paint;
+    }
     pub(super) fn clear(&mut self) {
         self.tone = [0; 5];
         self.preview = false;
@@ -96,11 +99,34 @@ impl Editor {
             let w = (ui.available_width() - ui.spacing().item_spacing.x * (tabs.len() - 1) as f32)
                 / tabs.len() as f32;
             for (tab, name) in tabs {
-                if ui
-                    .add_sized([w, 27.], Button::new(name).selected(self.panel.tab == tab))
-                    .clicked()
-                {
-                    self.panel.tab = tab;
+                let (rect, response) = ui.allocate_exact_size(vec2(w, 31.), Sense::click());
+                if response.clicked() {
+                    self.panel.tab = tab
+                }
+                let active = self.panel.tab == tab;
+                let ink = if active {
+                    ACCENT
+                } else if response.hovered() {
+                    TEXT
+                } else {
+                    MUTED
+                };
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    name,
+                    FontId::proportional(13.),
+                    ink,
+                );
+                if active {
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(
+                            rect.left_bottom() - vec2(0., 2.),
+                            vec2(rect.width(), 2.),
+                        ),
+                        1.,
+                        ACCENT,
+                    );
                 }
             }
         });
@@ -113,8 +139,14 @@ impl Editor {
                     self.paint_controls(ui)
                 }
                 Tab::Photo => preview = self.photo_controls(ui),
-                Tab::Design => self.design_controls(ui),
-                Tab::Batch => self.batch_controls(ui),
+                Tab::Design => {
+                    ui.strong("Text, frames & layout");
+                    self.design_controls(ui)
+                }
+                Tab::Batch => {
+                    ui.strong("Export sizes");
+                    self.batch_controls(ui)
+                }
                 #[cfg(target_arch = "wasm32")]
                 Tab::Ai => self.ai_controls(ui),
             }
@@ -135,9 +167,9 @@ impl Editor {
     }
 
     fn photo_controls(&mut self, ui: &mut Ui) -> bool {
-        ui.spacing_mut().item_spacing.y = 3.;
+        ui.spacing_mut().item_spacing.y = if ui.available_height() > 535. { 8. } else { 3. };
         ui.spacing_mut().button_padding.x = 6.;
-        ui.spacing_mut().slider_width = 105.;
+        ui.spacing_mut().slider_width = ui.available_width() - 118.;
         let layer = &self.doc.layers[self.doc.active];
         let name = match self.crop {
             Some([_, _, w, h]) => format!("Selection {w} × {h} · {}", layer.name),
@@ -290,7 +322,17 @@ impl Editor {
                 ("Mono", [0, 15, -100, 0, 0]),
                 ("Vivid", [2, 14, 32, 0, 0]),
             ] {
-                if ui.button(label).clicked() {
+                let tint = match label {
+                    "Film" => Color32::from_rgb(233, 190, 147),
+                    "Cool" => Color32::from_rgb(146, 199, 250),
+                    "Vivid" => Color32::from_rgb(235, 160, 206),
+                    _ => TEXT,
+                };
+                let width = (ui.max_rect().width() - 18.) / 4.;
+                if ui
+                    .add_sized([width, 26.], Button::new(RichText::new(label).color(tint)))
+                    .clicked()
+                {
                     self.apply_photo(|d| tune(d, settings));
                     self.panel.last_look = Some(self.rev);
                 }
@@ -324,7 +366,7 @@ impl Editor {
                 if ui.button("Reset").clicked() {
                     self.panel.tone = [0; 5];
                 }
-                if ui.ctx().screen_rect().width() >= 660. {
+                if ui.ctx().screen_rect().width() >= 860. {
                     preview |= ui.button("Hold preview").is_pointer_button_down_on()
                 }
             }
@@ -452,7 +494,7 @@ fn inspector_fits_minimum_window() {
         app.crop = rect;
         app.panel.tab = tab;
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(232., 468.))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(260., 474.))),
             ..Default::default()
         };
         let _ = ctx.run(input, |ctx| {
@@ -460,7 +502,7 @@ fn inspector_fits_minimum_window() {
                 app.controls(ui);
                 let rect = ui.min_rect();
                 assert!(
-                    rect.width() <= 232.5 && rect.height() <= 468.5,
+                    rect.width() <= 260.5 && rect.height() <= 474.5,
                     "tab {} uses {rect:?}",
                     tab as u8
                 );

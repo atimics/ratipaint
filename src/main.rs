@@ -1,8 +1,10 @@
 mod batch;
+mod chrome;
 mod design;
 mod engine;
 mod files;
 mod finish;
+mod paint;
 mod photo;
 mod selection;
 mod studio;
@@ -23,7 +25,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_inner_size([1180., 780.])
-            .with_min_inner_size([840., 580.]),
+            .with_min_inner_size([880., 620.]),
         ..Default::default()
     };
     eframe::run_native(
@@ -38,13 +40,19 @@ fn main() -> eframe::Result {
     )
 }
 
-const ACCENT: Color32 = Color32::from_rgb(107, 228, 200);
-const PANEL: Color32 = Color32::from_rgb(32, 35, 43);
+const ACCENT: Color32 = Color32::from_rgb(103, 232, 202);
+const PANEL: Color32 = Color32::from_rgb(30, 33, 41);
+const SUB: Color32 = Color32::from_rgb(24, 27, 34);
+const SELECTED: Color32 = Color32::from_rgb(31, 66, 67);
+const TEXT: Color32 = Color32::from_rgb(238, 241, 248);
+const MUTED: Color32 = Color32::from_rgb(161, 171, 191);
+const SURFACE: Color32 = Color32::from_rgb(46, 51, 63);
+const LINE: Color32 = Color32::from_rgb(58, 65, 79);
 const SAMPLING: TextureOptions = TextureOptions {
     minification: TextureFilter::Linear,
     ..TextureOptions::NEAREST
 };
-const BG: Color32 = Color32::from_rgb(19, 21, 27);
+const BG: Color32 = Color32::from_rgb(14, 16, 21);
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tool {
@@ -100,6 +108,7 @@ struct Editor {
     fit: bool,
     inspector: bool,
     panel: studio::Inspector,
+    paint: paint::Paint,
     batch: batch::Batch,
     design: design::Design,
     finish: finish::Finish,
@@ -132,7 +141,24 @@ impl Editor {
         style.visuals.panel_fill = PANEL;
         style.visuals.widgets.noninteractive.fg_stroke.color = Color32::from_gray(202);
         style.visuals.extreme_bg_color = BG;
-        style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(49, 54, 66);
+        style.visuals.widgets.inactive.weak_bg_fill = SURFACE;
+        style.visuals.widgets.inactive.bg_fill = LINE;
+        style.visuals.widgets.hovered.weak_bg_fill = LINE;
+        style.visuals.widgets.hovered.bg_stroke = Stroke::new(1., ACCENT);
+        style.visuals.widgets.active.weak_bg_fill = SELECTED;
+        style.visuals.widgets.active.bg_stroke = Stroke::new(1., ACCENT);
+        style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1., LINE);
+        style.visuals.widgets.noninteractive.bg_fill = SURFACE;
+        for w in [
+            &mut style.visuals.widgets.inactive,
+            &mut style.visuals.widgets.active,
+            &mut style.visuals.widgets.hovered,
+        ] {
+            w.corner_radius = CornerRadius::same(5);
+            w.expansion = 0.;
+        }
+        style.visuals.slider_trailing_fill = true;
+        style.visuals.window_stroke = Stroke::new(1., LINE);
         style.visuals.widgets.inactive.fg_stroke.color = Color32::from_gray(222);
         style.visuals.selection.bg_fill = Color32::from_rgb(29, 86, 83);
         style.visuals.selection.stroke = Stroke::new(1., ACCENT);
@@ -167,6 +193,7 @@ impl Editor {
             fit: true,
             inspector: false,
             panel: Default::default(),
+            paint: Default::default(),
             batch: Default::default(),
             design: Default::default(),
             finish: Default::default(),
@@ -455,107 +482,20 @@ impl Editor {
         }
     }
 
-    fn top(&mut self, ui: &mut Ui) {
-        let compact = ui.max_rect().width() < 810.;
-        if ui.ctx().screen_rect().width() < 660. {
-            if ui
-                .button(if self.inspector { "Canvas" } else { "Controls" })
-                .clicked()
-            {
-                self.inspector = !self.inspector
-            }
+    fn tools(&mut self, ui: &mut Ui, mobile: bool) {
+        let width = if mobile {
+            (ui.available_width() - 6. * ui.spacing().item_spacing.x) / 7.
         } else {
-            ui.colored_label(ACCENT, RichText::new("RatiPaint").strong().size(17.));
-        }
-        ui.separator();
-        if self.pending.is_some() {
-            self.action_bar(ui);
-            return;
-        }
-        if let Some(rect) = self.crop {
-            self.selection_bar(ui, rect);
-            return;
-        }
-        ui.spacing_mut().button_padding.x = 7.;
-        if ui.button("New").clicked() {
-            self.request(Action::New)
-        }
-        if ui.button("Open").clicked() {
-            self.browse()
-        }
-        if ui
-            .button("Save")
-            .on_hover_text(if cfg!(target_arch = "wasm32") {
-                "Download project"
-            } else {
-                "Save project · Shift + click for Save As"
-            })
-            .clicked()
-        {
-            self.write(false, ui.input(|i| i.modifiers.shift));
-        }
-        if cfg!(target_arch = "wasm32") {
-            if ui.button("PNG").on_hover_text("Export PNG").clicked() {
-                self.write(true, false);
-            }
-            if ui.button("JPG").on_hover_text("Export JPEG").clicked() {
-                self.write(true, true);
-            }
-        } else if ui.button("Export").on_hover_text("PNG or JPEG").clicked() {
-            self.write(true, true);
-        }
-        let [w, h] = self.doc.size();
-        if engine::fits(w, h, self.doc.layers.len() + 1) {
-            if ui
-                .button("Place")
-                .on_hover_text("Add image as a layer")
-                .clicked()
-            {
-                self.place_file()
-            }
-            if (!cfg!(target_arch = "wasm32") || self.has_copy()) && ui.button("Paste").clicked() {
-                self.paste()
-            }
-        }
-        ui.separator();
-        if !self.undo.is_empty() && ui.button("Undo").clicked() {
-            self.history(true)
-        }
-        if !self.redo.is_empty() && ui.button("Redo").clicked() {
-            self.history(false)
-        }
-        let mut transform = |ui: &mut Ui| {
-            if ui.button("Resize").clicked() {
-                self.request(Action::Resize)
-            }
-            if ui
-                .button("Flip")
-                .on_hover_text("Flip horizontally")
-                .clicked()
-            {
-                self.edit(Doc::flip)
-            }
-            if ui
-                .button("Rotate")
-                .on_hover_text("Rotate 90° clockwise")
-                .clicked()
-            {
-                self.edit(Doc::rotate);
-                self.zoom = 0.
-            }
+            56.
         };
-        if compact {
-            transform(ui);
-        } else {
-            ui.with_layout(Layout::right_to_left(Align::Center), transform);
-        }
-    }
-
-    fn tools(&mut self, ui: &mut Ui) {
         for (tool, label, key) in TOOLS {
-            let (rect, r) = ui.allocate_exact_size(vec2(60., 57.), Sense::click());
+            let (rect, r) =
+                ui.allocate_exact_size(vec2(width, if mobile { 49. } else { 55. }), Sense::click());
             if r.clicked() {
                 self.tool = tool;
+                if mobile {
+                    self.inspector = false;
+                }
                 self.crop = None
             }
             let active = tool == self.tool;
@@ -564,7 +504,7 @@ impl Editor {
                     rect,
                     6.,
                     if active {
-                        ui.visuals().selection.bg_fill
+                        SELECTED
                     } else {
                         Color32::from_gray(58)
                     },
@@ -658,156 +598,7 @@ impl Editor {
                     line(&[(-9, 0), (9, 0)])
                 }
             }
-            r.on_hover_text(key.name());
-        }
-    }
-
-    fn paint_controls(&mut self, ui: &mut Ui) {
-        let [r, g, b] = self.color;
-        ui.horizontal(|ui| {
-            ui.strong("Color");
-            ui.monospace(format!("#{r:02X}{g:02X}{b:02X}"));
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.), Sense::hover());
-            ui.painter()
-                .rect_filled(rect, 4., Color32::from_rgb(r, g, b));
-        });
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.;
-            for hex in [
-                0x1d212c, 0xffffff, 0xff635f, 0xffa657, 0xffdd66, 0x7fdc90, 0x22bcb1, 0x447fff,
-                0x995eea, 0xf660b3,
-            ] {
-                let [_, r, g, b] = (hex as u32).to_be_bytes();
-                let (rect, res) = ui.allocate_exact_size(Vec2::splat(19.), Sense::click());
-                if res.clicked() {
-                    self.color = [r, g, b]
-                }
-                ui.painter()
-                    .rect_filled(rect, 4., Color32::from_rgb(r, g, b));
-                if self.color == [r, g, b] || res.hovered() {
-                    ui.painter().rect_stroke(
-                        rect.expand(1.),
-                        5.,
-                        (1., Color32::WHITE),
-                        StrokeKind::Outside,
-                    );
-                }
-            }
-        });
-        ui.horizontal(|ui| {
-            for (label, v) in ["R", "G", "B"].into_iter().zip(&mut self.color) {
-                ui.label(label);
-                ui.add(DragValue::new(v).range(0..=255));
-            }
-        });
-        ui.separator();
-        ui.spacing_mut().slider_width = 110.;
-        ui.add(
-            Slider::new(&mut self.size, 1..=512)
-                .logarithmic(true)
-                .suffix(" px")
-                .text("Size"),
-        );
-        ui.add(Slider::new(&mut self.strength, 1..=255).text("Alpha"));
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.strong("Layers");
-            let [w, h] = self.doc.size();
-            if engine::fits(w, h, self.doc.layers.len() + 1) {
-                if ui.button("+ Add").clicked() {
-                    self.edit(Doc::add)
-                }
-                if ui.button("Duplicate").clicked() {
-                    self.edit(Doc::duplicate)
-                }
-            }
-        });
-        let i = self.doc.active;
-        let n = self.doc.layers.len();
-        let visible = self.doc.layers[i].visible;
-        let mut opacity = self.doc.layers[i].opacity;
-        let slider = ui.add(Slider::new(&mut opacity, 0..=255).text("Opacity"));
-        if slider.changed() {
-            if !slider.dragged()
-                || slider.drag_started()
-                || !ui.data(|d| d.get_temp(slider.id).unwrap_or(false))
-            {
-                self.checkpoint();
-                ui.data_mut(|d| d.insert_temp(slider.id, true));
-            }
-            self.doc.layers[i].opacity = opacity;
-            self.texture = None;
-        }
-        if !slider.dragged() {
-            ui.data_mut(|d| d.remove::<bool>(slider.id));
-        }
-        ui.horizontal(|ui| {
-            ui.spacing_mut().button_padding.x = 7.;
-            if i + 1 < n && ui.button("Up").clicked() {
-                self.edit(|d| d.move_layer(true))
-            }
-            if i > 0 && ui.button("Down").clicked() {
-                self.edit(|d| d.move_layer(false))
-            }
-            if i > 0
-                && visible
-                && self.doc.layers[i - 1].visible
-                && ui.button("Merge").on_hover_text("Merge down").clicked()
-            {
-                self.edit(Doc::merge_down)
-            }
-            if n > 1 && ui.button("Delete").clicked() {
-                self.edit(Doc::remove)
-            }
-        });
-        if self.doc.layers[self.doc.active].visible {
-            ui.horizontal(|ui| {
-                if ui.button("Grayscale").clicked() {
-                    self.edit(Doc::grayscale)
-                }
-                if ui.button("Invert").clicked() {
-                    self.edit(Doc::invert)
-                }
-            });
-        }
-        ui.separator();
-        let n = self.doc.layers.len();
-        let rows = ((ui.available_height() - 42.) / 34.).max(1.) as usize;
-        let old_active = self.doc.active;
-        let page = (n - 1 - self.doc.active) / rows;
-        let end = n - page * rows;
-        for j in (end.saturating_sub(rows)..end).rev() {
-            ui.horizontal(|ui| {
-                let mut show = self.doc.layers[j].visible;
-                if ui
-                    .checkbox(&mut show, "")
-                    .on_hover_text("Visible")
-                    .changed()
-                {
-                    self.edit(|d| d.layers[j].visible = show)
-                }
-                let button = Button::new(&self.doc.layers[j].name)
-                    .selected(self.doc.active == j)
-                    .truncate();
-                if ui.add_sized([ui.available_width(), 26.], button).clicked() {
-                    self.doc.active = j
-                }
-            });
-        }
-        if rows < n {
-            ui.horizontal(|ui| {
-                ui.label(format!("{} / {}", page + 1, n.div_ceil(rows)));
-                if page > 0 && ui.button("Previous").clicked() {
-                    self.doc.active = end
-                }
-                if end > rows && ui.button("Next").clicked() {
-                    self.doc.active = end - rows - 1
-                }
-            });
-        }
-        if old_active != self.doc.active {
-            self.finish = Default::default();
-            self.panel.clear()
+            r.on_hover_text(format!("{label}  ·  {}", key.name()));
         }
     }
 
@@ -1006,72 +797,62 @@ impl Editor {
         #[cfg(target_arch = "wasm32")]
         {
             let size = ctx.screen_rect().size() * ctx.zoom_factor();
-            let scale = (size.x / 410.).min(size.y / 630.).clamp(0.45, 1.);
+            let scale = (size.x / 410.).min(size.y / 680.).clamp(0.45, 1.);
             if (ctx.zoom_factor() - scale).abs() > 0.002 {
                 ctx.set_zoom_factor(scale)
             }
             self.web_input(ctx);
         }
         self.shortcuts(ctx);
-        let panel = Frame::NONE.fill(PANEL).inner_margin(10.);
+        let mobile = ctx.screen_rect().width() < 860.;
+        let panel = Frame::NONE
+            .fill(PANEL)
+            .inner_margin(Margin::symmetric(14, 10));
+        let bar = Frame::NONE.fill(SUB).inner_margin(Margin::symmetric(12, 6));
         TopBottomPanel::top("actions").frame(panel).show(ctx, |ui| {
-            if ui.available_width() < 810. {
-                ui.horizontal_wrapped(|ui| self.top(ui));
+            if mobile {
+                ui.horizontal_wrapped(|ui| self.header(ui, true));
             } else {
-                ui.horizontal(|ui| self.top(ui));
+                ui.horizontal(|ui| self.header(ui, false));
             }
         });
-        TopBottomPanel::bottom("info").frame(panel).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let [w, h] = self.doc.size();
-                if ui.button("Fit").clicked() {
-                    self.zoom = 0.
-                }
-                if ui.button("100%").clicked() {
-                    self.fit = false;
-                    self.zoom = 1.;
-                    self.pan = Vec2::ZERO
-                }
-                ui.monospace(format!("{:.0}%  ·  {w} × {h} px", self.zoom * 100.));
-                ui.separator();
-                if self.saved != self.rev {
-                    ui.colored_label(ACCENT, "Edited");
-                }
-                let name = self
-                    .path
-                    .as_ref()
-                    .and_then(|p| p.file_name()?.to_str())
-                    .unwrap_or("Untitled");
-                ui.add(
-                    Label::new(if self.status.is_empty() {
-                        name
-                    } else {
-                        &self.status
-                    })
-                    .truncate(),
-                );
-            });
-        });
         let enabled = self.pending.is_none();
-        SidePanel::left("tools")
-            .resizable(false)
-            .exact_width(80.)
-            .frame(panel)
-            .show(ctx, |ui| {
-                ui.add_enabled_ui(enabled, |ui| self.tools(ui));
+        if enabled && (!mobile || !self.inspector) {
+            TopBottomPanel::top("options").frame(bar).show(ctx, |ui| {
+                if mobile {
+                    ui.horizontal_wrapped(|ui| self.options(ui, true));
+                } else {
+                    ui.horizontal(|ui| self.options(ui, false));
+                }
             });
-        let narrow = ctx.screen_rect().width() < 660.;
-        if narrow && self.inspector {
-            CentralPanel::default().frame(panel).show(ctx, |ui| {
-                ui.set_max_width(252.);
-                ui.add_enabled_ui(enabled, |ui| self.controls(ui));
-            });
-            return;
         }
-        if !narrow {
+        TopBottomPanel::bottom("info").frame(bar).show(ctx, |ui| {
+            ui.horizontal(|ui| self.footer(ui, mobile));
+        });
+        if mobile {
+            if self.inspector {
+                CentralPanel::default().frame(panel).show(ctx, |ui| {
+                    ui.add_enabled_ui(enabled, |ui| self.controls(ui));
+                });
+                return;
+            }
+            TopBottomPanel::bottom("tools").frame(bar).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.;
+                    ui.add_enabled_ui(enabled, |ui| self.tools(ui, true))
+                });
+            });
+        } else {
+            SidePanel::left("tools")
+                .resizable(false)
+                .exact_width(72.)
+                .frame(Frame::NONE.fill(PANEL).inner_margin(8.))
+                .show(ctx, |ui| {
+                    ui.add_enabled_ui(enabled, |ui| self.tools(ui, false));
+                });
             SidePanel::right("inspector")
                 .resizable(false)
-                .exact_width(252.)
+                .exact_width(288.)
                 .frame(panel)
                 .show(ctx, |ui| {
                     ui.add_enabled_ui(enabled, |ui| self.controls(ui));
