@@ -138,7 +138,7 @@ impl Editor {
             None => layer.name.clone(),
         };
         ui.horizontal(|ui| {
-            if self.crop.is_none() {
+            if layer.visible && layer.opacity > 0 {
                 let action = if self.panel.more { "Back" } else { "More" };
                 if ui.button(action).clicked() {
                     self.panel.more = !self.panel.more
@@ -164,7 +164,7 @@ impl Editor {
             return false;
         }
 
-        if self.panel.more && self.crop.is_none() {
+        if self.panel.more {
             self.finish_controls(ui);
             return false;
         }
@@ -190,6 +190,7 @@ impl Editor {
     fn apply_photo(&mut self, change: impl FnOnce(&mut Doc)) {
         let rect = self.crop;
         self.edit(|d| selected(d, rect, change));
+        self.crop = rect;
     }
 
     fn layer_effects(&mut self, ui: &mut Ui) {
@@ -432,7 +433,17 @@ fn inspector_fits_minimum_window() {
     app.doc.active = 4;
     app.panel.tone = [-100; 5];
     app.panel.palette = vec![[0; 3]; 8];
-    for tab in [Tab::Paint, Tab::Photo, Tab::Design, Tab::Batch] {
+    let selection = Some([2, 1, 2, 2]);
+    for (tab, more, rect) in [
+        (Tab::Paint, false, None),
+        (Tab::Photo, false, None),
+        (Tab::Photo, false, selection),
+        (Tab::Photo, true, selection),
+        (Tab::Design, false, None),
+        (Tab::Batch, false, None),
+    ] {
+        app.panel.more = more;
+        app.crop = rect;
         app.panel.tab = tab;
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(232., 468.))),

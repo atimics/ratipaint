@@ -184,7 +184,6 @@ impl Editor {
 
     fn reset(&mut self, doc: Doc, path: Option<PathBuf>) {
         self.doc = doc;
-        self.finish = Default::default();
         self.path = path;
         self.undo.clear();
         self.redo.clear();
@@ -196,6 +195,7 @@ impl Editor {
 
     fn invalidate(&mut self) {
         self.panel.clear();
+        self.finish = Default::default();
         self.texture = None;
         self.last = None;
         self.crop = None;
@@ -806,6 +806,7 @@ impl Editor {
             });
         }
         if old_active != self.doc.active {
+            self.finish = Default::default();
             self.panel.clear()
         }
     }
