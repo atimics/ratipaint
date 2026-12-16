@@ -291,3 +291,135 @@ impl Doc {
         self.layers[self.active].pixels = Arc::new(result);
     }
 }
+
+impl Doc {
+    fn under(&mut self, name: &str, opacity: u8, render: impl FnOnce(&RgbaImage) -> RgbaImage) {
+        let [w, h] = self.size();
+        if !fits(w, h, self.layers.len() + 1) || opacity == 0 {
+            return;
+        }
+        let Some(src) = self.subject() else {
+            return;
+        };
+        let pixels = Arc::new(render(src));
+        self.layers.insert(
+            self.active,
+            Layer {
+                name: name.into(),
+                visible: true,
+                opacity,
+                pixels,
+            },
+        );
+        self.active += 1;
+    }
+
+    pub fn backdrop(&mut self, [r, g, b]: [u8; 3]) {
+        self.under("Backdrop", 255, |p| {
+            RgbaImage::from_pixel(p.width(), p.height(), Rgba([r, g, b, 255]))
+        });
+    }
+
+    pub fn shadow(&mut self, blur: u32, offset: i32, opacity: u8) {
+        self.under("Shadow", opacity, |p| {
+            let (w, h) = p.dimensions();
+            let d = offset.clamp(-8192, 8192);
+            let mask = GrayImage::from_fn(w, h, |x, y| Luma([p[(x, y)][3]]));
+            let alpha = if blur == 0 {
+                mask
+            } else {
+                fast_blur(&mask, blur.min(100) as f32)
+            };
+            RgbaImage::from_fn(w, h, |x, y| {
+                let a = alpha
+                    .get_pixel_checked((x as i32 - d) as u32, (y as i32 - d) as u32)
+                    .map_or(0, |v| v[0]);
+                Rgba([0, 0, 0, a])
+            })
+        });
+    }
+
+    pub fn outline(&mut self, width: u32, [r, g, b]: [u8; 3]) {
+        if width == 0 {
+            return;
+        }
+        self.under("Outline", 255, |p| {
+            let (w, h) = p.dimensions();
+            let mut distance = p
+                .pixels()
+                .map(|q| if q[3] > 32 { 0u8 } else { 255 })
+                .collect::<Vec<_>>();
+            let len = distance.len();
+            let stride = w as usize;
+            for _ in 0..2 {
+                for i in 0..len {
+                    let mut d = distance[i];
+                    if i % stride != 0 {
+                        d = d.min(distance[i - 1].saturating_add(3));
+                    }
+                    if i >= stride {
+                        let j = i - stride;
+                        d = d.min(distance[j].saturating_add(3));
+                        if i % stride != 0 {
+                            d = d.min(distance[j - 1].saturating_add(4));
+                        }
+                        if i % stride + 1 < stride {
+                            d = d.min(distance[j + 1].saturating_add(4));
+                        }
+                    }
+                    distance[i] = d;
+                }
+                distance.reverse();
+            }
+            RgbaImage::from_fn(w, h, |x, y| {
+                let d = distance[(x + w * y) as usize];
+                let a = (width.min(80) * 3 + 2).saturating_sub(u32::from(d)).min(3) * 85;
+                Rgba([r, g, b, a as u8])
+            })
+        });
+    }
+
+    pub fn palette(&self) -> Vec<[u8; 3]> {
+        let mut bins = vec![[0u64; 4]; 4096];
+        let [w, h] = self.size();
+        let stride = ((w * h) / 200_000).max(1) | 1;
+        for y in (0..h).step_by(128) {
+            let row = self.composite_region([0, y, w, 128]);
+            for p in row.pixels().step_by(stride as usize) {
+                let bin = usize::from(p[0] >> 4) * 256
+                    + usize::from(p[1] >> 4) * 16
+                    + usize::from(p[2] >> 4);
+                let a = u64::from(p[3]);
+                for i in 0..3 {
+                    bins[bin][i] += u64::from(p[i]) * a;
+                }
+                bins[bin][3] += a;
+            }
+        }
+        let mut candidates: Vec<([u8; 3], u64)> = bins
+            .into_iter()
+            .filter(|v| v[3] > 0)
+            .map(|v| (std::array::from_fn(|i| (v[i] / v[3]) as u8), v[3]))
+            .collect();
+        let mut colors: Vec<[u8; 3]> = Vec::new();
+        while colors.len() < 8 && !candidates.is_empty() {
+            let score = |(p, n): &([u8; 3], u64)| {
+                let gap = colors
+                    .iter()
+                    .map(|q| {
+                        (0..3)
+                            .map(|i| u64::from(q[i].abs_diff(p[i])).pow(2))
+                            .sum::<u64>()
+                    })
+                    .min()
+                    .unwrap_or(1);
+                gap * n.isqrt()
+            };
+            let i = (0..candidates.len())
+                .max_by_key(|&i| score(&candidates[i]))
+                .unwrap();
+            colors.push(candidates.swap_remove(i).0);
+        }
+        colors
+    }
+}
