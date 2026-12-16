@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="referrer" content="no-referrer">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#13151b">
   <title>RatiPaint</title>
@@ -18,11 +19,20 @@
   <script type="module">
     const status = document.getElementById("status");
     try {
-      const { default: init, start } = await import("./ratipaint.js");
-      await init();
-      await start();
-      status.remove();
-      document.getElementById("canvas").focus();
+      const root = "./build/";
+      if (/[?&](code|rp_auth|error)=/.test(location.search) &&
+          (await import(root + "router.mjs")).handleCallback()) {
+        status.textContent = "Return to the original RatiPaint tab.";
+      } else {
+        const [{default: init, start}, ai] = await Promise.all([
+          import(root + "ratipaint.js"), import(root + "ai.mjs")
+        ]);
+        globalThis.RatiAI = ai;
+        await init();
+        await start();
+        status.remove();
+        document.getElementById("canvas").focus();
+      }
     } catch (error) {
       console.error(error);
       status.textContent = "RatiPaint could not start. Check WebGL support and reload.";

@@ -8,6 +8,8 @@ enum Tab {
     Photo,
     Design,
     Batch,
+    #[cfg(target_arch = "wasm32")]
+    Ai,
 }
 
 pub(super) struct Inspector {
@@ -88,6 +90,8 @@ impl Editor {
                 (Tab::Photo, "Photo"),
                 (Tab::Design, "Design"),
                 (Tab::Batch, "Batch"),
+                #[cfg(target_arch = "wasm32")]
+                (Tab::Ai, "AI"),
             ];
             let w = (ui.available_width() - ui.spacing().item_spacing.x * (tabs.len() - 1) as f32)
                 / tabs.len() as f32;
@@ -111,6 +115,8 @@ impl Editor {
                 Tab::Photo => preview = self.photo_controls(ui),
                 Tab::Design => self.design_controls(ui),
                 Tab::Batch => self.batch_controls(ui),
+                #[cfg(target_arch = "wasm32")]
+                Tab::Ai => self.ai_controls(ui),
             }
             if preview != self.panel.preview {
                 self.panel.preview = preview;

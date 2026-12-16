@@ -1,3 +1,4 @@
+mod ai;
 use super::*;
 use js_sys::{Array, Uint8Array};
 use std::{
@@ -65,6 +66,7 @@ pub(super) fn read(file: web_sys::File, place: bool, inbox: Inbox, ctx: Context)
 pub(super) struct Browser {
     pub(super) ctx: Context,
     pub(super) batch_files: Rc<RefCell<Option<web_sys::FileList>>>,
+    ai: ai::Ai,
     input: HtmlInputElement,
     place: Rc<Cell<bool>>,
     inbox: Inbox,
@@ -137,6 +139,7 @@ impl Browser {
         warn.forget();
         Self {
             ctx: ctx.clone(),
+            ai: Default::default(),
             input,
             batch_files,
             place,
@@ -192,6 +195,7 @@ impl Editor {
         if self.pending.is_some() || self.last.is_some() {
             return;
         }
+        self.poll_ai(ctx);
         if let Some(file) = ctx.input(|i| i.raw.dropped_files.first().cloned())
             && let Some(bytes) = file.bytes
         {
