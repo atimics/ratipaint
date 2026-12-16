@@ -6,6 +6,7 @@ enum Tab {
     #[default]
     Paint,
     Photo,
+    Design,
     Batch,
 }
 
@@ -15,6 +16,8 @@ pub(super) struct Inspector {
     tolerance: u8,
     preview: bool,
     palette: Vec<[u8; 3]>,
+    last_look: Option<u64>,
+    more: bool,
 }
 
 impl Default for Inspector {
@@ -25,6 +28,8 @@ impl Default for Inspector {
             tolerance: 30,
             preview: false,
             palette: Vec::new(),
+            last_look: None,
+            more: false,
         }
     }
 }
@@ -38,16 +43,35 @@ fn tune(doc: &mut Doc, [light, contrast, saturation, warmth, detail]: [i32; 5]) 
     }
 }
 
+fn selected(doc: &mut Doc, rect: Option<[u32; 4]>, change: impl FnOnce(&mut Doc)) {
+    let Some(area) = rect else { return change(doc) };
+    let mut layer = doc.layers[doc.active].clone();
+    layer.pixels = doc.extract(area).into();
+    let mut patch = Doc {
+        layers: vec![layer],
+        active: 0,
+    };
+    change(&mut patch);
+    let dest = Arc::make_mut(&mut doc.layers[doc.active].pixels);
+    imageops::replace(
+        dest,
+        &*patch.layers[0].pixels,
+        area[0].into(),
+        area[1].into(),
+    );
+}
+
 impl Inspector {
     pub(super) fn clear(&mut self) {
         self.tone = [0; 5];
         self.preview = false;
+        self.last_look = None;
     }
 
-    pub(super) fn composite(&self, doc: &Doc) -> RgbaImage {
+    pub(super) fn composite(&self, doc: &Doc, rect: Option<[u32; 4]>) -> RgbaImage {
         if self.preview {
             let mut next = doc.clone();
-            tune(&mut next, self.tone);
+            selected(&mut next, rect, |d| tune(d, self.tone));
             next.composite()
         } else {
             doc.composite()
@@ -62,6 +86,7 @@ impl Editor {
             let tabs = [
                 (Tab::Paint, "Paint"),
                 (Tab::Photo, "Photo"),
+                (Tab::Design, "Design"),
                 (Tab::Batch, "Batch"),
             ];
             let w = (ui.available_width() - ui.spacing().item_spacing.x * (tabs.len() - 1) as f32)
@@ -84,6 +109,7 @@ impl Editor {
                     self.paint_controls(ui)
                 }
                 Tab::Photo => preview = self.photo_controls(ui),
+                Tab::Design => self.design_controls(ui),
                 Tab::Batch => self.batch_controls(ui),
             }
             if preview != self.panel.preview {
@@ -103,11 +129,23 @@ impl Editor {
     }
 
     fn photo_controls(&mut self, ui: &mut Ui) -> bool {
-        ui.spacing_mut().item_spacing.y = 4.;
+        ui.spacing_mut().item_spacing.y = 3.;
         ui.spacing_mut().button_padding.x = 6.;
         ui.spacing_mut().slider_width = 105.;
         let layer = &self.doc.layers[self.doc.active];
-        ui.add(Label::new(RichText::new(&layer.name).strong().color(ACCENT)).truncate());
+        let name = match self.crop {
+            Some([_, _, w, h]) => format!("Selection {w} × {h} · {}", layer.name),
+            None => layer.name.clone(),
+        };
+        ui.horizontal(|ui| {
+            if layer.visible && layer.opacity > 0 {
+                let action = if self.panel.more { "Back" } else { "More" };
+                if ui.button(action).clicked() {
+                    self.panel.more = !self.panel.more
+                }
+            }
+            ui.add(Label::new(RichText::new(name).strong().color(ACCENT)).truncate());
+        });
         if !layer.visible || layer.opacity == 0 {
             ui.label(if layer.visible {
                 "Layer opacity is zero"
@@ -126,6 +164,36 @@ impl Editor {
             return false;
         }
 
+        if self.panel.more {
+            self.finish_controls(ui);
+            return false;
+        }
+        if self.crop.is_some() {
+            ui.horizontal(|ui| {
+                if ui.button("Enhance selection").clicked() {
+                    self.apply_photo(Doc::enhance)
+                }
+                if ui.button("Deselect").clicked() {
+                    self.crop = None
+                }
+            });
+            ui.separator();
+        } else {
+            self.layer_effects(ui)
+        }
+        let preview = self.adjustments(ui);
+        ui.separator();
+        self.palette_controls(ui);
+        preview
+    }
+
+    fn apply_photo(&mut self, change: impl FnOnce(&mut Doc)) {
+        let rect = self.crop;
+        self.edit(|d| selected(d, rect, change));
+        self.crop = rect;
+    }
+
+    fn layer_effects(&mut self, ui: &mut Ui) {
         let [w, h] = self.doc.size();
         let count = self.doc.layers.len();
         ui.horizontal(|ui| {
@@ -199,10 +267,6 @@ impl Editor {
             }
         });
         ui.separator();
-        let preview = self.adjustments(ui);
-        ui.separator();
-        self.palette_controls(ui);
-        preview
     }
 
     fn adjustments(&mut self, ui: &mut Ui) -> bool {
@@ -213,6 +277,19 @@ impl Editor {
             3_000_000
         };
         let cheap = w as usize * h as usize * self.doc.layers.len() <= budget;
+        ui.horizontal(|ui| {
+            for (label, settings) in [
+                ("Film", [3, -13, -18, 17, 0]),
+                ("Cool", [0, 6, 2, -32, 0]),
+                ("Mono", [0, 15, -100, 0, 0]),
+                ("Vivid", [2, 14, 32, 0, 0]),
+            ] {
+                if ui.button(label).clicked() {
+                    self.apply_photo(|d| tune(d, settings));
+                    self.panel.last_look = Some(self.rev);
+                }
+            }
+        });
         let mut preview = false;
         for (name, v) in ["Light", "Contrast", "Saturation", "Warmth", "Detail"]
             .into_iter()
@@ -227,10 +304,16 @@ impl Editor {
         let tone = self.panel.tone;
         ui.horizontal(|ui| {
             if tone == [0; 5] {
-                ui.weak("Detail   – Blur    + Sharpen");
+                if self.panel.last_look == Some(self.rev) {
+                    if ui.button("Reset look").clicked() {
+                        self.history(true)
+                    }
+                } else {
+                    ui.label("Detail   – Blur    + Sharpen");
+                }
             } else {
                 if ui.button("Apply").clicked() {
-                    self.edit(|d| tune(d, tone));
+                    self.apply_photo(|d| tune(d, tone));
                 }
                 if ui.button("Reset").clicked() {
                     self.panel.tone = [0; 5];
@@ -317,7 +400,7 @@ fn photo_edits_and_preview_preserve_source() {
     app.reset(doc, None);
     app.panel.tone = [40, 10, 15, 0, 0];
     app.panel.preview = true;
-    let preview = app.panel.composite(&app.doc);
+    let preview = app.panel.composite(&app.doc, None);
     assert_ne!(preview, original);
     assert_eq!(app.doc.composite(), original);
     let tone = app.panel.tone;
@@ -350,7 +433,17 @@ fn inspector_fits_minimum_window() {
     app.doc.active = 4;
     app.panel.tone = [-100; 5];
     app.panel.palette = vec![[0; 3]; 8];
-    for tab in [Tab::Paint, Tab::Photo, Tab::Batch] {
+    let selection = Some([2, 1, 2, 2]);
+    for (tab, more, rect) in [
+        (Tab::Paint, false, None),
+        (Tab::Photo, false, None),
+        (Tab::Photo, false, selection),
+        (Tab::Photo, true, selection),
+        (Tab::Design, false, None),
+        (Tab::Batch, false, None),
+    ] {
+        app.panel.more = more;
+        app.crop = rect;
         app.panel.tab = tab;
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(232., 468.))),
@@ -368,4 +461,26 @@ fn inspector_fits_minimum_window() {
             });
         });
     }
+}
+
+#[test]
+fn preview_and_apply_limit_tone_to_selection() {
+    let mut app = Editor::new(&Context::default(), None);
+    let mut doc = Doc::new(5, 4);
+    doc.fill([0, 0], [220, 80, 40, 255]);
+    app.reset(doc, None);
+    let before = app.doc.composite();
+    app.crop = Some([1, 1, 2, 1]);
+    let mono = [0, 0, -100, 0, 0];
+    app.panel.tone = mono;
+    app.panel.preview = true;
+    let preview = app.panel.composite(&app.doc, app.crop);
+    app.apply_photo(|d| tune(d, mono));
+    assert_eq!(app.doc.composite(), preview);
+    for (x, y, p) in preview.enumerate_pixels() {
+        assert_eq!(*p != before[(x, y)], y == 1 && (1..3).contains(&x));
+    }
+    assert_eq!(app.undo.len(), 1);
+    app.history(true);
+    assert_eq!(app.doc.composite(), before);
 }

@@ -2279,8 +2279,10 @@ dependencies = [
 name = "ratipaint"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "arboard",
  "eframe",
+ "epaint_default_fonts",
  "image",
  "js-sys",
  "rfd",

@@ -1,6 +1,8 @@
 mod batch;
+mod design;
 mod engine;
 mod files;
+mod finish;
 mod photo;
 mod selection;
 mod studio;
@@ -99,6 +101,8 @@ struct Editor {
     inspector: bool,
     panel: studio::Inspector,
     batch: batch::Batch,
+    design: design::Design,
+    finish: finish::Finish,
     #[cfg(target_arch = "wasm32")]
     web: web::Browser,
     #[cfg(not(target_arch = "wasm32"))]
@@ -164,6 +168,8 @@ impl Editor {
             inspector: false,
             panel: Default::default(),
             batch: Default::default(),
+            design: Default::default(),
+            finish: Default::default(),
             #[cfg(target_arch = "wasm32")]
             web: web::Browser::new(ctx),
             #[cfg(not(target_arch = "wasm32"))]
@@ -189,6 +195,7 @@ impl Editor {
 
     fn invalidate(&mut self) {
         self.panel.clear();
+        self.finish = Default::default();
         self.texture = None;
         self.last = None;
         self.crop = None;
@@ -799,6 +806,7 @@ impl Editor {
             });
         }
         if old_active != self.doc.active {
+            self.finish = Default::default();
             self.panel.clear()
         }
     }
@@ -945,7 +953,7 @@ impl Editor {
             self.last = None
         }
         let tex = self.texture.get_or_insert_with(|| {
-            let composite = self.panel.composite(&self.doc);
+            let composite = self.panel.composite(&self.doc, self.crop);
             let max = ui.input(|i| i.max_texture_side as u32);
             let reduced;
             let pixels = if w.max(h) > max {
