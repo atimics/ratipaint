@@ -3,6 +3,7 @@ mod chrome;
 mod commands;
 use commands::Cmd;
 mod design;
+mod effects;
 mod engine;
 mod files;
 mod finish;
@@ -114,6 +115,7 @@ struct Editor {
     paint: paint::Paint,
     batch: batch::Batch,
     design: design::Design,
+    effects: effects::Effects,
     finish: finish::Finish,
     #[cfg(target_arch = "wasm32")]
     web: web::Browser,
@@ -200,6 +202,7 @@ impl Editor {
             paint: Default::default(),
             batch: Default::default(),
             design: Default::default(),
+            effects: Default::default(),
             finish: Default::default(),
             #[cfg(target_arch = "wasm32")]
             web: web::Browser::new(ctx),
@@ -225,6 +228,7 @@ impl Editor {
     }
 
     fn invalidate(&mut self) {
+        self.effects.holding = false;
         self.panel.clear();
         self.finish = Default::default();
         self.texture = None;
@@ -756,7 +760,10 @@ impl Editor {
             self.last = None
         }
         let tex = self.texture.get_or_insert_with(|| {
-            let composite = self.panel.composite(&self.doc, self.crop);
+            let composite = self
+                .effects
+                .preview(&self.doc, self.crop)
+                .unwrap_or_else(|| self.panel.composite(&self.doc, self.crop));
             let max = ui.input(|i| i.max_texture_side as u32);
             let reduced;
             let pixels = if w.max(h) > max {
@@ -842,6 +849,10 @@ impl Editor {
             ui.horizontal(|ui| self.footer(ui, mobile));
         });
         if mobile {
+            if !self.inspector && self.effects.holding {
+                self.effects.holding = false;
+                self.texture = None;
+            }
             if self.inspector {
                 CentralPanel::default().frame(panel).show(ctx, |ui| {
                     ui.add_enabled_ui(enabled, |ui| self.controls(ui));
