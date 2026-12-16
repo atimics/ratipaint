@@ -27,25 +27,35 @@ fn extension(path: &Path) -> String {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load(path: &Path) -> Result<Doc, String> {
+    load_limited(path, u32::MAX)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_limited(path: &Path, limit: u32) -> Result<Doc, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let info = file.metadata().map_err(|e| e.to_string())?;
     if !info.is_file() {
         return Err("Choose an image file".into());
     }
-    read_file(path, BufReader::new(file), info.len()).map_err(|e| e.to_string())
+    read_file(path, BufReader::new(file), info.len(), limit).map_err(|e| e.to_string())
 }
 
 #[cfg(any(test, target_arch = "wasm32"))]
 pub fn decode(name: &Path, bytes: &[u8]) -> Result<Doc, String> {
-    read_file(name, Cursor::new(bytes), bytes.len() as u64).map_err(|e| e.to_string())
+    decode_limited(name, bytes, u32::MAX)
 }
 
-fn read_file(path: &Path, reader: impl BufRead + Seek, len: u64) -> FileResult<Doc> {
+#[cfg(any(test, target_arch = "wasm32"))]
+pub fn decode_limited(name: &Path, bytes: &[u8], limit: u32) -> Result<Doc, String> {
+    read_file(name, Cursor::new(bytes), bytes.len() as u64, limit).map_err(|e| e.to_string())
+}
+
+fn read_file(path: &Path, reader: impl BufRead + Seek, len: u64, limit: u32) -> FileResult<Doc> {
     if len > 384 << 20 {
         return Err("Choose an image file under 384 MB".into());
     }
     if extension(path) == "rpaint" {
-        return read_project(reader);
+        return read_project(reader, limit);
     }
     let mut input = ImageReader::new(reader).with_guessed_format()?;
     if !matches!(
@@ -57,7 +67,7 @@ fn read_file(path: &Path, reader: impl BufRead + Seek, len: u64) -> FileResult<D
     input.limits(limits(8192, 8192));
     let mut decoder = input.into_decoder()?;
     let (w, h) = decoder.dimensions();
-    if !fits(w, h, 1) {
+    if !fits(w, h, 1) || w * h > limit {
         return Err("Image is too large".into());
     }
     let orientation = decoder.orientation()?;
@@ -91,14 +101,14 @@ fn bytes<const N: usize>(input: &mut impl Read) -> std::io::Result<[u8; N]> {
     Ok(buf)
 }
 
-fn read_project(mut input: impl Read) -> FileResult<Doc> {
+fn read_project(mut input: impl Read, limit: u32) -> FileResult<Doc> {
     if &bytes(&mut input)? != MAGIC {
         return Err("Invalid or unsupported RatiPaint project".into());
     }
     let w = u32::from_le_bytes(bytes(&mut input)?);
     let h = u32::from_le_bytes(bytes(&mut input)?);
     let [count, active] = bytes(&mut input)?.map(usize::from);
-    if active >= count || !fits(w, h, count) {
+    if active >= count || !fits(w, h, count) || w * h * count as u32 > limit {
         return Err("Invalid project size or layer count".into());
     }
     let mut layers = Vec::with_capacity(count);
@@ -161,7 +171,7 @@ fn write_project(doc: &Doc, out: &mut (impl Write + Seek)) -> FileResult<()> {
     Ok(())
 }
 
-fn encode(doc: &Doc, ext: &str, out: &mut (impl Write + Seek)) -> FileResult<()> {
+fn encode(doc: &Doc, ext: &str, quality: u8, out: &mut (impl Write + Seek)) -> FileResult<()> {
     if doc.active >= doc.layers.len() {
         return Err("No active layer".into());
     }
@@ -172,6 +182,7 @@ fn encode(doc: &Doc, ext: &str, out: &mut (impl Write + Seek)) -> FileResult<()>
     match ext {
         "rpaint" => write_project(doc, out)?,
         "png" => doc.composite().write_to(out, ImageFormat::Png)?,
+        "webp" => doc.composite().write_to(out, ImageFormat::WebP)?,
         "jpg" | "jpeg" => {
             let mut pixels = doc.composite();
             for pixel in pixels.pixels_mut() {
@@ -181,7 +192,7 @@ fn encode(doc: &Doc, ext: &str, out: &mut (impl Write + Seek)) -> FileResult<()>
                 }
                 pixel[3] = 255;
             }
-            JpegEncoder::new_with_quality(out, 94).encode_image(&pixels)?;
+            JpegEncoder::new_with_quality(out, quality).encode_image(&pixels)?;
         }
         _ => return Err("Save as .rpaint, .png, .jpg or .jpeg".into()),
     }
@@ -190,13 +201,33 @@ fn encode(doc: &Doc, ext: &str, out: &mut (impl Write + Seek)) -> FileResult<()>
 
 #[cfg(any(test, target_arch = "wasm32"))]
 pub fn encode_bytes(doc: &Doc, ext: &str) -> Result<Vec<u8>, String> {
+    encode_quality(doc, ext, 94)
+}
+
+pub fn encode_quality(doc: &Doc, ext: &str, quality: u8) -> Result<Vec<u8>, String> {
     let mut out = Cursor::new(Vec::new());
-    encode(doc, &ext.to_ascii_lowercase(), &mut out).map_err(|e| e.to_string())?;
+    encode(doc, &ext.to_ascii_lowercase(), quality, &mut out).map_err(|e| e.to_string())?;
     Ok(out.into_inner())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save(doc: &Doc, path: &Path) -> Result<(), String> {
+    atomic(path, |writer| encode(doc, &extension(path), 94, writer))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_zip(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if extension(path) != "zip" {
+        return Err("Use .zip".into());
+    }
+    atomic(path, |writer| Ok(writer.write_all(bytes)?))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn atomic(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> FileResult<()>,
+) -> Result<(), String> {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -212,7 +243,7 @@ pub fn save(doc: &Doc, path: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let replace = || -> FileResult<()> {
         let mut writer = BufWriter::new(file);
-        encode(doc, &extension(path), &mut writer)?;
+        write(&mut writer)?;
         writer.flush()?;
         writer.get_ref().sync_all()?;
         drop(writer);
@@ -254,6 +285,7 @@ mod tests {
             let name = format!("ink.{ext}");
             let path = Path::new(&name);
             let bytes = encode_bytes(&doc, ext).unwrap();
+            assert!(decode_limited(path, &bytes, 47).is_err());
             let loaded = decode(path, &bytes).unwrap();
             assert_eq!(loaded.size(), doc.size());
             match ext {
@@ -296,7 +328,7 @@ mod tests {
         doc.layers[1].name = "x".repeat(65536);
         assert!(save(&doc, &file).is_err());
         assert_eq!(fs::read(&file).unwrap(), data);
-        assert!(read_project(&data[..data.len() - 1]).is_err());
+        assert!(read_project(&data[..data.len() - 1], u32::MAX).is_err());
         fs::remove_file(file).unwrap();
     }
 
