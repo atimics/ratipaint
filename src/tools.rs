@@ -124,6 +124,17 @@ impl Editor {
             return;
         }
         if self.doc.layers[self.doc.active].visible {
+            if self.doc.layers[self.doc.active].opacity > 0
+                && ui
+                    .button("Heal")
+                    .on_hover_text("Replace selection with nearby texture")
+                    .clicked()
+            {
+                self.try_edit(
+                    |d| d.heal(rect),
+                    "Select a smaller area with pixels around it",
+                );
+            }
             if ui.button("Cut").clicked() {
                 self.copy(true)
             }

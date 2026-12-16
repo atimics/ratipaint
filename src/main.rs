@@ -1,6 +1,9 @@
+mod batch;
 mod engine;
 mod files;
+mod photo;
 mod selection;
+mod studio;
 mod tools;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -94,6 +97,8 @@ struct Editor {
     checker: TextureHandle,
     fit: bool,
     inspector: bool,
+    panel: studio::Inspector,
+    batch: batch::Batch,
     #[cfg(target_arch = "wasm32")]
     web: web::Browser,
     #[cfg(not(target_arch = "wasm32"))]
@@ -157,6 +162,8 @@ impl Editor {
             ),
             fit: true,
             inspector: false,
+            panel: Default::default(),
+            batch: Default::default(),
             #[cfg(target_arch = "wasm32")]
             web: web::Browser::new(ctx),
             #[cfg(not(target_arch = "wasm32"))]
@@ -181,6 +188,7 @@ impl Editor {
     }
 
     fn invalidate(&mut self) {
+        self.panel.clear();
         self.texture = None;
         self.last = None;
         self.crop = None;
@@ -647,7 +655,7 @@ impl Editor {
         }
     }
 
-    fn controls(&mut self, ui: &mut Ui) {
+    fn paint_controls(&mut self, ui: &mut Ui) {
         let [r, g, b] = self.color;
         ui.horizontal(|ui| {
             ui.strong("Color");
@@ -758,6 +766,7 @@ impl Editor {
         ui.separator();
         let n = self.doc.layers.len();
         let rows = ((ui.available_height() - 42.) / 34.).max(1.) as usize;
+        let old_active = self.doc.active;
         let page = (n - 1 - self.doc.active) / rows;
         let end = n - page * rows;
         for j in (end.saturating_sub(rows)..end).rev() {
@@ -788,6 +797,9 @@ impl Editor {
                     self.doc.active = end - rows - 1
                 }
             });
+        }
+        if old_active != self.doc.active {
+            self.panel.clear()
         }
     }
 
@@ -933,7 +945,7 @@ impl Editor {
             self.last = None
         }
         let tex = self.texture.get_or_insert_with(|| {
-            let composite = self.doc.composite();
+            let composite = self.panel.composite(&self.doc);
             let max = ui.input(|i| i.max_texture_side as u32);
             let reduced;
             let pixels = if w.max(h) > max {
@@ -978,6 +990,7 @@ impl Editor {
     }
 
     fn frame(&mut self, ctx: &Context) {
+        self.poll_batch();
         if ctx.input(|i| i.viewport().close_requested()) && self.rev != self.saved {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.request(Action::Close)
