@@ -22,11 +22,24 @@ pub async fn start() -> Result<(), JsValue> {
         webgl_context_option: eframe::WebGlContextOption::WebGl2,
         ..Default::default()
     };
+    let example = if web_sys::window().unwrap().location().search()? == "?example=afterglow" {
+        let path = PathBuf::from("Afterglow.rpaint");
+        let doc = files::decode(&path, include_bytes!("../web/Afterglow.rpaint"))?;
+        Some((path, doc))
+    } else {
+        None
+    };
     eframe::WebRunner::new()
         .start(
             canvas,
             options,
-            Box::new(|cc| Ok(Box::new(Editor::new(&cc.egui_ctx, None)))),
+            Box::new(move |cc| {
+                let mut app = Editor::new(&cc.egui_ctx, None);
+                if let Some((path, doc)) = example {
+                    app.reset(doc, Some(path));
+                }
+                Ok(Box::new(app))
+            }),
         )
         .await
 }
