@@ -199,8 +199,31 @@ impl Doc {
                 if weight == 0. || pixel[3] == 0 {
                     continue;
                 }
+                let grain = [
+                    (x.wrapping_sub(i - x + 1), j, true),
+                    (x + w + (x + w - i - 1), j, true),
+                    (i, y.wrapping_sub(j - y + 1), false),
+                    (i, y + h + (y + h - j - 1), false),
+                ]
+                .into_iter()
+                .find_map(|(u, v, horizontal)| {
+                    let (a, b) = if horizontal {
+                        ((u, v.wrapping_sub(1)), (u, v + 1))
+                    } else {
+                        ((u.wrapping_sub(1), v), (u + 1, v))
+                    };
+                    let p = src.get_pixel_checked(u, v)?;
+                    let q = src.get_pixel_checked(a.0, a.1)?;
+                    let r = src.get_pixel_checked(b.0, b.1)?;
+                    if p[3].min(q[3]).min(r[3]) == 0 {
+                        return None;
+                    }
+                    let residual = gray(*p) - (gray(*q) + gray(*r)) / 2;
+                    (residual.abs() <= 36).then_some(residual as f32 * 0.45)
+                })
+                .unwrap_or(0.);
                 for c in 0..3 {
-                    let v = (sum[c] / weight).round() as u8;
+                    let v = (sum[c] / weight + grain).round() as u8;
                     changed |= v != pixel[c];
                     pixel[c] = v;
                 }
@@ -251,7 +274,9 @@ impl Doc {
         let lo = percentile(n / 100);
         let hi = percentile(n - 1 - n / 100);
         let mid = percentile(n / 2);
-        let contrast = ((232 - (hi - lo)) / 2).clamp(0, 38);
+        let contrast = ((232 - (hi - lo)) / 2)
+            .clamp(0, 38)
+            .min((128 - (mid - 128).abs()) / 2);
         let light = ((128 - mid) * (100 + contrast) / 500).clamp(-16, 24);
         self.adjust(light, contrast, 12, 0);
     }
@@ -302,8 +327,15 @@ impl Doc {
             return;
         };
         let pixels = Arc::new(render(src));
+        let mut index = self.active;
+        while name == "Backdrop"
+            && index > 0
+            && matches!(self.layers[index - 1].name.as_str(), "Shadow" | "Outline")
+        {
+            index -= 1;
+        }
         self.layers.insert(
-            self.active,
+            index,
             Layer {
                 name: name.into(),
                 visible: true,
@@ -421,5 +453,109 @@ impl Doc {
             colors.push(candidates.swap_remove(i).0);
         }
         colors
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn photo(w: u32, h: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Doc {
+        let mut doc = Doc::new(w, h);
+        doc.layers[1].pixels = Arc::new(RgbaImage::from_fn(w, h, |x, y| Rgba(pixel(x, y))));
+        doc
+    }
+
+    #[test]
+    fn cutout_follows_gradient_and_preserves_enclosed_background() {
+        let mut doc = photo(41, 41, |x, y| {
+            if (10..=30).contains(&x) && (10..=30).contains(&y) && (x, y) != (20, 20) {
+                [220, 25, 10, 255]
+            } else {
+                [180 + x as u8, 180 + y as u8, 205, 255]
+            }
+        });
+        let before = doc.clone();
+        assert!(doc.cutout(30));
+        let src = doc.subject().unwrap();
+        assert_eq!(src[(0, 20)][3], 0);
+        assert_eq!(src[(30, 20)][3], 255);
+        assert_eq!(src[(20, 20)][3], 255);
+        assert_eq!(before.subject().unwrap()[(0, 20)][3], 255);
+        assert!(!doc.cutout(30));
+        assert!(!photo(4, 4, |_, _| [255; 4]).cutout(120));
+    }
+
+    #[test]
+    fn heal_uses_surrounding_gradient_and_keeps_alpha() {
+        let mut doc = photo(30, 20, |x, y| {
+            let value = if (10..20).contains(&x) && (5..15).contains(&y) {
+                0
+            } else {
+                (60 + x * 4 + y) as u8
+            };
+            [value, value, value, 171]
+        });
+        let saved = doc.clone();
+        assert!(!doc.heal([0, 0, 30, 20]));
+        assert!(!doc.heal([u32::MAX, 1, 4, 4]));
+        assert!(doc.heal([10, 5, 10, 10]));
+        let src = doc.subject().unwrap();
+        assert_eq!(src[(15, 10)].0, [130, 130, 130, 171]);
+        assert!(src[(18, 10)][0] > src[(11, 10)][0]);
+        assert_eq!(saved.subject().unwrap()[(15, 10)][0], 0);
+        assert_eq!(src[(5, 7)], saved.subject().unwrap()[(5, 7)]);
+    }
+
+    #[test]
+    fn effects_stay_editable_below_subject() {
+        let mut doc = photo(21, 21, |x, y| {
+            if x.abs_diff(10) < 3 && y.abs_diff(10) < 3 {
+                [255; 4]
+            } else {
+                [0; 4]
+            }
+        });
+        let saved = doc.subject().unwrap().clone();
+        doc.shadow(2, 3, 100);
+        doc.outline(2, [18, 50, 100]);
+        doc.backdrop([22, 34, 18]);
+        assert_eq!(doc.active, 4);
+        assert_eq!(doc.subject().unwrap(), &saved);
+        assert_eq!(doc.layers[1].pixels[(0, 0)].0, [22, 34, 18, 255]);
+        assert_eq!(doc.layers[2].opacity, 100);
+        assert!(doc.layers[2].pixels[(13, 13)][3] > doc.layers[2].pixels[(9, 9)][3]);
+        assert!(doc.layers[3].pixels[(6, 10)][3] > 0);
+        assert_eq!(doc.layers[3].pixels[(0, 0)][3], 0);
+    }
+
+    #[test]
+    fn blur_tiny_and_narrow_images() {
+        for (w, h) in [(1, 1), (1, 31), (13, 1), (2, 2), (3, 7)] {
+            let mut doc = photo(w, h, |_, _| [40, 30, 50, 190]);
+            doc.detail(-100);
+            doc.detail(100);
+            doc.shadow(100, 0, 200);
+            assert_eq!(doc.layers[1].pixels.dimensions(), (w, h));
+        }
+    }
+
+    #[test]
+    fn palette_and_adjustments_skip_hidden_pixels() {
+        let mut doc = photo(16, 16, |x, _| [x as u8 * 16, 20, 80, 128]);
+        assert_eq!(doc.palette().len(), 8);
+        let snapshot = doc.clone();
+        doc.adjust(0, 0, 0, 0);
+        assert_eq!(snapshot.subject(), doc.subject());
+        doc.enhance();
+        assert_ne!(snapshot.subject(), doc.subject());
+        doc.adjust(10, 20, 30, 40);
+        doc.detail(50);
+        doc.detail(-100);
+        assert!(doc.subject().unwrap().pixels().all(|p| p[3] == 128));
+        doc.layers[1].visible = false;
+        doc.shadow(0, 0, 255);
+        assert_eq!(doc.layers.len(), 2);
+        assert_eq!(doc.palette(), vec![[255; 3]]);
     }
 }
