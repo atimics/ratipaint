@@ -54,10 +54,10 @@ impl Editor {
                 ui.add_space(36.)
             }
         } else if history_icon(ui, true) {
-            self.history(true)
+            self.run(Cmd::Undo)
         }
         if !self.redo.is_empty() && history_icon(ui, false) {
-            self.history(false)
+            self.run(Cmd::Redo)
         }
     }
 
@@ -76,6 +76,7 @@ impl Editor {
                 .button(if self.inspector { "Canvas" } else { "Controls" })
                 .clicked()
             {
+                self.search = Default::default();
                 self.inspector = !self.inspector
             }
         } else {
@@ -86,10 +87,10 @@ impl Editor {
             return;
         }
         if ui.button("New").clicked() {
-            self.request(Action::New)
+            self.run(Cmd::New)
         }
         if ui.button("Open").clicked() {
-            self.browse()
+            self.run(Cmd::Open)
         }
         let [w, h] = self.doc.size();
         if engine::fits(w, h, self.doc.layers.len() + 1) {
@@ -98,12 +99,13 @@ impl Editor {
                 .on_hover_text("Add image as a layer")
                 .clicked()
             {
-                self.place_file()
+                self.run(Cmd::Place)
             }
             if (!cfg!(target_arch = "wasm32") || self.has_copy()) && ui.button("Paste").clicked() {
-                self.paste()
+                self.run(Cmd::Paste)
             }
         }
+        self.search_button(ui, mobile);
         if !mobile {
             if !self.undo.is_empty() || !self.redo.is_empty() {
                 ui.add_space(4.);
@@ -153,20 +155,20 @@ impl Editor {
                 })
                 .clicked()
             {
-                self.write(false, ui.input(|i| i.modifiers.shift));
+                self.run(Cmd::Save(ui.input(|i| i.modifiers.shift)));
             }
             if cfg!(target_arch = "wasm32") {
                 if ui.button("JPG").on_hover_text("Export JPEG").clicked() {
-                    self.write(true, true);
+                    self.run(Cmd::Export(true));
                 }
                 if ui.button("PNG").on_hover_text("Export PNG").clicked() {
-                    self.write(true, false);
+                    self.run(Cmd::Export(false));
                 }
                 if !mobile {
                     ui.colored_label(MUTED, "Export");
                 }
             } else if ui.button("Export").on_hover_text("PNG or JPEG").clicked() {
-                self.write(true, true);
+                self.run(Cmd::Export(false));
             }
         };
         if mobile {
@@ -180,7 +182,11 @@ impl Editor {
         ui.spacing_mut().slider_width = if mobile { 69. } else { 104. };
         ui.spacing_mut().button_padding.x = 7.;
         if let Some(rect) = self.crop {
-            self.selection_bar(ui, rect);
+            if self.search.open {
+                ui.label(format!("Selection {} × {} px", rect[2], rect[3]));
+            } else {
+                self.selection_bar(ui, rect);
+            }
             return;
         }
         if mobile && self.inspector {
@@ -199,8 +205,7 @@ impl Editor {
             ui.painter()
                 .rect_stroke(rect, 5., (1., MUTED), StrokeKind::Inside);
             if response.on_hover_text("Edit color").clicked() {
-                self.panel.paint_tab();
-                self.inspector = mobile;
+                self.run(Cmd::Panel(studio::Tab::Paint));
             }
         }
         if matches!(self.tool, Brush | Eraser) {
@@ -219,32 +224,31 @@ impl Editor {
         }
         let mut transform = |ui: &mut Ui| {
             if ui.button("Resize").clicked() {
-                self.request(Action::Resize)
+                self.run(Cmd::Resize)
             }
             if ui
                 .button("Flip")
                 .on_hover_text("Flip horizontally")
                 .clicked()
             {
-                self.edit(Doc::flip)
+                self.run(Cmd::Flip)
             }
             if ui
                 .button("Rotate")
                 .on_hover_text("Rotate 90° clockwise")
                 .clicked()
             {
-                self.edit(Doc::rotate);
-                self.zoom = 0.
+                self.run(Cmd::Rotate)
             }
             if !mobile {
                 ui.separator();
             }
-            if self.doc.layers[self.doc.active].visible {
+            if self.available(Cmd::Invert) {
                 if ui.button("Invert").clicked() {
-                    self.edit(Doc::invert)
+                    self.run(Cmd::Invert)
                 }
                 if ui.button("Grayscale").clicked() {
-                    self.edit(Doc::grayscale)
+                    self.run(Cmd::Gray)
                 }
             }
         };
@@ -259,20 +263,15 @@ impl Editor {
         ui.spacing_mut().button_padding = vec2(6., 3.);
         ui.spacing_mut().interact_size.y = 23.;
         if ui.button("Fit").clicked() {
-            self.zoom = 0.
+            self.run(Cmd::Fit)
         }
         if ui.button("100%").clicked() {
-            self.fit = false;
-            self.zoom = 1.;
-            self.pan = Vec2::ZERO
+            self.run(Cmd::Zoom(0))
         }
         if !mobile {
             for label in ["−", "+"] {
                 if ui.button(label).clicked() {
-                    let old = self.zoom.max(0.01);
-                    self.zoom = (old * if label == "+" { 1.25 } else { 0.8 }).clamp(0.01, 64.);
-                    self.fit = false;
-                    self.pan *= self.zoom / old;
+                    self.run(Cmd::Zoom(if label == "+" { 1 } else { -1 }));
                 }
                 if label != "+" {
                     ui.monospace(format!("{:.0}%", self.zoom * 100.));
