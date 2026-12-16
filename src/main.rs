@@ -93,6 +93,7 @@ struct Editor {
     texture: Option<TextureHandle>,
     checker: TextureHandle,
     fit: bool,
+    inspector: bool,
     #[cfg(target_arch = "wasm32")]
     web: web::Browser,
     #[cfg(not(target_arch = "wasm32"))]
@@ -154,6 +155,7 @@ impl Editor {
                 TextureOptions::NEAREST_REPEAT,
             ),
             fit: true,
+            inspector: false,
             #[cfg(target_arch = "wasm32")]
             web: web::Browser::new(ctx),
             #[cfg(not(target_arch = "wasm32"))]
@@ -433,7 +435,17 @@ impl Editor {
     }
 
     fn top(&mut self, ui: &mut Ui) {
-        ui.colored_label(ACCENT, RichText::new("RatiPaint").strong().size(17.));
+        let compact = ui.max_rect().width() < 810.;
+        if ui.ctx().screen_rect().width() < 660. {
+            if ui
+                .button(if self.inspector { "Canvas" } else { "Controls" })
+                .clicked()
+            {
+                self.inspector = !self.inspector
+            }
+        } else {
+            ui.colored_label(ACCENT, RichText::new("RatiPaint").strong().size(17.));
+        }
         ui.separator();
         if self.pending.is_some() {
             self.action_bar(ui);
@@ -491,7 +503,7 @@ impl Editor {
         if !self.redo.is_empty() && ui.button("Redo").clicked() {
             self.history(false)
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let mut transform = |ui: &mut Ui| {
             if ui.button("Resize").clicked() {
                 self.request(Action::Resize)
             }
@@ -510,7 +522,12 @@ impl Editor {
                 self.edit(Doc::rotate);
                 self.zoom = 0.
             }
-        });
+        };
+        if compact {
+            transform(ui);
+        } else {
+            ui.with_layout(Layout::right_to_left(Align::Center), transform);
+        }
     }
 
     fn tools(&mut self, ui: &mut Ui) {
@@ -960,11 +977,22 @@ impl Editor {
             self.request(Action::Close)
         }
         #[cfg(target_arch = "wasm32")]
-        self.web_input(ctx);
+        {
+            let size = ctx.screen_rect().size() * ctx.zoom_factor();
+            let scale = (size.x / 410.).min(size.y / 630.).clamp(0.45, 1.);
+            if (ctx.zoom_factor() - scale).abs() > 0.002 {
+                ctx.set_zoom_factor(scale)
+            }
+            self.web_input(ctx);
+        }
         self.shortcuts(ctx);
         let panel = Frame::NONE.fill(PANEL).inner_margin(10.);
         TopBottomPanel::top("actions").frame(panel).show(ctx, |ui| {
-            ui.horizontal(|ui| self.top(ui));
+            if ui.available_width() < 810. {
+                ui.horizontal_wrapped(|ui| self.top(ui));
+            } else {
+                ui.horizontal(|ui| self.top(ui));
+            }
         });
         TopBottomPanel::bottom("info").frame(panel).show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -1005,13 +1033,23 @@ impl Editor {
             .show(ctx, |ui| {
                 ui.add_enabled_ui(enabled, |ui| self.tools(ui));
             });
-        SidePanel::right("inspector")
-            .resizable(false)
-            .exact_width(252.)
-            .frame(panel)
-            .show(ctx, |ui| {
+        let narrow = ctx.screen_rect().width() < 660.;
+        if narrow && self.inspector {
+            CentralPanel::default().frame(panel).show(ctx, |ui| {
+                ui.set_max_width(252.);
                 ui.add_enabled_ui(enabled, |ui| self.controls(ui));
             });
+            return;
+        }
+        if !narrow {
+            SidePanel::right("inspector")
+                .resizable(false)
+                .exact_width(252.)
+                .frame(panel)
+                .show(ctx, |ui| {
+                    ui.add_enabled_ui(enabled, |ui| self.controls(ui));
+                });
+        }
         CentralPanel::default()
             .frame(Frame::NONE.fill(BG))
             .show(ctx, |ui| self.canvas(ui));
