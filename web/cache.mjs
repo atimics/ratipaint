@@ -1,6 +1,8 @@
-async function verified(response, hash, size) {
+const partSize = 64 * 1024 * 1024;
+
+async function read(response, bytes) {
   if (!response?.ok || !response.body) return null;
-  const bytes = new Uint8Array(size);
+  const size = bytes.length;
   const reader = response.body.getReader();
   let offset = 0;
   for (;;) {
@@ -13,7 +15,10 @@ async function verified(response, hash, size) {
     bytes.set(value, offset);
     offset += value.byteLength;
   }
-  if (offset !== size) return null;
+  return offset === size;
+}
+
+async function verified(bytes, hash) {
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
   const actual = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
   return actual === hash ? bytes : null;
@@ -26,7 +31,16 @@ export async function asset(key, url, sha256, size, downloading) {
     cache = await caches.open("ratipaint-models-v1");
     const cached = await cache.match(path);
     if (cached) {
-      const valid = await verified(cached, sha256, size);
+      const bytes = new Uint8Array(size);
+      let complete = true;
+      for (let i = 0; i < size; i += partSize) {
+        const part = i === 0 ? cached : await cache.match(path + "/" + i);
+        if (!await read(part, bytes.subarray(i, i + partSize))) {
+          complete = false;
+          break;
+        }
+      }
+      const valid = complete && await verified(bytes, sha256);
       if (valid) return valid;
       await cache.delete(path);
     }
@@ -39,8 +53,17 @@ export async function asset(key, url, sha256, size, downloading) {
     referrerPolicy: "no-referrer",
     cache: "no-store",
   });
-  const bytes = await verified(response, sha256, size);
-  if (!bytes) throw new Error("Model file failed verification. Check your connection and retry.");
-  if (cache) await cache.put(path, new Response(bytes)).catch(() => {});
+  const bytes = new Uint8Array(size);
+  if (!await read(response, bytes) || !await verified(bytes, sha256))
+    throw new Error("Model file failed verification. Check your connection and retry.");
+  if (cache) {
+    try {
+      for (let i = partSize; i < size; i += partSize)
+        await cache.put(path + "/" + i, new Response(bytes.subarray(i, i + partSize)));
+      await cache.put(path, new Response(bytes.subarray(0, partSize)));
+    } catch {
+      return bytes;
+    }
+  }
   return bytes;
 }
