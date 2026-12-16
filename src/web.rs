@@ -45,9 +45,9 @@ pub async fn start() -> Result<(), JsValue> {
 }
 
 type Incoming = Result<(PathBuf, Vec<u8>, bool), String>;
-type Inbox = Rc<RefCell<Option<Incoming>>>;
+pub(super) type Inbox = Rc<RefCell<Option<Incoming>>>;
 
-fn read(file: web_sys::File, place: bool, inbox: Inbox, ctx: Context) {
+pub(super) fn read(file: web_sys::File, place: bool, inbox: Inbox, ctx: Context) {
     spawn_local(async move {
         let result = if file.size() > (384u32 << 20) as f64 {
             Err("Choose an image under 384 MB".into())
@@ -63,7 +63,8 @@ fn read(file: web_sys::File, place: bool, inbox: Inbox, ctx: Context) {
 }
 
 pub(super) struct Browser {
-    ctx: Context,
+    pub(super) ctx: Context,
+    pub(super) batch_files: Rc<RefCell<Option<web_sys::FileList>>>,
     input: HtmlInputElement,
     place: Rc<Cell<bool>>,
     inbox: Inbox,
@@ -81,13 +82,18 @@ impl Browser {
         input.set_type("file");
         input.set_accept(".rpaint,.png,.jpg,.jpeg,.webp");
         let inbox = Inbox::default();
+        let batch_files = Rc::new(RefCell::new(None));
         let dirty = Rc::new(Cell::new(false));
         let place = Rc::new(Cell::new(false));
         let change = Closure::wrap(Box::new({
+            let selected = batch_files.clone();
             let (inbox, ctx, place) = (inbox.clone(), ctx.clone(), place.clone());
             move |event: web_sys::Event| {
                 let input: HtmlInputElement = event.target().unwrap().unchecked_into();
-                if let Some(file) = input.files().and_then(|f| f.get(0)) {
+                if input.multiple() {
+                    selected.replace(input.files());
+                    ctx.request_repaint();
+                } else if let Some(file) = input.files().and_then(|f| f.get(0)) {
                     read(file, place.get(), inbox.clone(), ctx.clone())
                 }
             }
@@ -132,6 +138,7 @@ impl Browser {
         Self {
             ctx: ctx.clone(),
             input,
+            batch_files,
             place,
             inbox,
             dirty,
@@ -142,16 +149,24 @@ impl Browser {
 
     fn pick(&self, place: bool) {
         self.place.set(place);
+        self.input.set_multiple(false);
+        self.input.set_value("");
+        self.input.click();
+    }
+
+    pub(super) fn pick_batch(&self) {
+        self.input.set_multiple(true);
         self.input.set_value("");
         self.input.click();
     }
 }
 
-fn download(name: &str, ext: &str, bytes: &[u8]) -> Result<(), JsValue> {
+pub(super) fn download(name: &str, ext: &str, bytes: &[u8]) -> Result<(), JsValue> {
     let options = BlobPropertyBag::new();
     options.set_type(match ext {
         "png" => "image/png",
         "jpg" => "image/jpeg",
+        "zip" => "application/zip",
         _ => "application/octet-stream",
     });
     let blob = Blob::new_with_u8_array_sequence_and_options(
