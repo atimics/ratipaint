@@ -188,7 +188,7 @@ impl Editor {
             );
             ui.label(info("status"));
             if busy == "cloud" {
-                ui.weak("Canceling may still use credits.");
+                ui.colored_label(MUTED, "Canceling may still use credits.");
             }
             if ui.button("Cancel").clicked() {
                 command("cancel");
@@ -229,7 +229,10 @@ impl Editor {
                 ui.label(
                     "Use your account to generate or edit images. Models may use paid credits.",
                 );
-                ui.weak("The key stays in this tab. Review spending limits at sign-in.");
+                ui.colored_label(
+                    MUTED,
+                    "The key stays in this tab. Review spending limits at sign-in.",
+                );
                 if action(ui, "Connect OpenRouter") {
                     start = Some("connect");
                     ai.include = false;
@@ -254,7 +257,7 @@ impl Editor {
                     }
                 } else {
                     ui.horizontal(|ui| {
-                        if ui.button("←").clicked() {
+                        if ui.button("<").clicked() {
                             command("prev");
                         }
                         ui.add_sized(
@@ -262,7 +265,7 @@ impl Editor {
                             Label::new(info("name")).truncate(),
                         )
                         .on_hover_text(info("model"));
-                        if ui.button("→").clicked() {
+                        if ui.button(">").clicked() {
                             command("next");
                         }
                     });
@@ -282,9 +285,9 @@ impl Editor {
                         "Sends only your prompt to OpenRouter and provider."
                     });
                     if !more {
-                        ui.weak("Layer limit reached");
+                        ui.colored_label(MUTED, "Layer limit reached");
                     } else if ai.include && !shown {
-                        ui.weak("Choose a visible layer");
+                        ui.colored_label(MUTED, "Choose a visible layer");
                     } else if !rate.is_empty()
                         && !ai.cloud_prompt.trim().is_empty()
                         && action(
@@ -325,7 +328,7 @@ impl Editor {
             ui.strong(label);
             if task == "generate" {
                 prompt(ui, &mut ai.prompt);
-                ui.weak("512 × 512 · added as a new layer");
+                ui.colored_label(MUTED, "512 × 512 · added as a new layer");
             } else {
                 ui.add(Label::new(format!("Layer · {}", layer.name)).truncate());
             }
@@ -356,7 +359,7 @@ impl Editor {
                         "https://huggingface.co/olmeange/pictility-models"
                     },
                 );
-                ui.weak(size);
+                ui.colored_label(MUTED, size);
             });
             if !limit.is_empty() {
                 ui.label(limit);
@@ -365,7 +368,7 @@ impl Editor {
             {
                 start = Some(task);
             }
-            ui.weak("Runs locally · no uploads");
+            ui.colored_label(MUTED, "Runs locally · no uploads");
             if !stored.is_empty() && ui.button("Clear downloaded models").clicked() {
                 command("clear");
             }
