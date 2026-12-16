@@ -2,12 +2,18 @@ mod engine;
 mod files;
 mod selection;
 mod tools;
+#[cfg(target_arch = "wasm32")]
+mod web;
+#[cfg(target_arch = "wasm32")]
+fn main() {}
 
 use eframe::egui::*;
 use engine::Doc;
+#[cfg(not(target_arch = "wasm32"))]
 use rfd::FileDialog;
 use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
@@ -87,11 +93,24 @@ struct Editor {
     texture: Option<TextureHandle>,
     checker: TextureHandle,
     fit: bool,
+    #[cfg(target_arch = "wasm32")]
+    web: web::Browser,
+    #[cfg(not(target_arch = "wasm32"))]
     clipboard: Option<arboard::Clipboard>,
     movement: Option<[i32; 2]>,
 }
 
 impl Editor {
+    fn has_copy(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            true
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.web.has_copy()
+        }
+    }
     fn new(ctx: &Context, path: Option<PathBuf>) -> Self {
         let mut style = Style {
             visuals: Visuals::dark(),
@@ -135,6 +154,9 @@ impl Editor {
                 TextureOptions::NEAREST_REPEAT,
             ),
             fit: true,
+            #[cfg(target_arch = "wasm32")]
+            web: web::Browser::new(ctx),
+            #[cfg(not(target_arch = "wasm32"))]
             clipboard: None,
             movement: None,
         };
@@ -205,6 +227,7 @@ impl Editor {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn open(&mut self, p: PathBuf) {
         match files::load(&p) {
             Ok(doc) => self.reset(doc, Some(p)),
@@ -223,16 +246,19 @@ impl Editor {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn image_dialog() -> FileDialog {
         FileDialog::new().add_filter("Images", &["rpaint", "png", "jpeg", "jpg", "webp"])
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn browse(&mut self) {
         if let Some(p) = Self::image_dialog().pick_file() {
             self.request(Action::Open(p))
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn write(&mut self, export: bool, save_as: bool) -> bool {
         let ext = if export { "png" } else { "rpaint" };
         let current = self.path.as_ref();
@@ -360,6 +386,7 @@ impl Editor {
         if ctx.wants_keyboard_input() || self.pending.is_some() || self.last.is_some() {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.first()?.path.clone()) {
             self.request(Action::Open(p));
             return;
@@ -381,7 +408,7 @@ impl Editor {
                 self.write(false, shift);
             }
             if pressed(Key::E) {
-                self.write(true, true);
+                self.write(true, shift);
             }
             if pressed(Key::Num0) {
                 self.zoom = 0.
@@ -425,12 +452,23 @@ impl Editor {
         }
         if ui
             .button("Save")
-            .on_hover_text("Save project · Shift + click for Save As")
+            .on_hover_text(if cfg!(target_arch = "wasm32") {
+                "Download project"
+            } else {
+                "Save project · Shift + click for Save As"
+            })
             .clicked()
         {
             self.write(false, ui.input(|i| i.modifiers.shift));
         }
-        if ui.button("Export").on_hover_text("PNG or JPEG").clicked() {
+        if cfg!(target_arch = "wasm32") {
+            if ui.button("PNG").on_hover_text("Export PNG").clicked() {
+                self.write(true, false);
+            }
+            if ui.button("JPG").on_hover_text("Export JPEG").clicked() {
+                self.write(true, true);
+            }
+        } else if ui.button("Export").on_hover_text("PNG or JPEG").clicked() {
             self.write(true, true);
         }
         let [w, h] = self.doc.size();
@@ -442,7 +480,7 @@ impl Editor {
             {
                 self.place_file()
             }
-            if ui.button("Paste").clicked() {
+            if (!cfg!(target_arch = "wasm32") || self.has_copy()) && ui.button("Paste").clicked() {
                 self.paste()
             }
         }
@@ -921,6 +959,8 @@ impl Editor {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.request(Action::Close)
         }
+        #[cfg(target_arch = "wasm32")]
+        self.web_input(ctx);
         self.shortcuts(ctx);
         let panel = Frame::NONE.fill(PANEL).inner_margin(10.);
         TopBottomPanel::top("actions").frame(panel).show(ctx, |ui| {
@@ -980,7 +1020,9 @@ impl Editor {
 
 impl eframe::App for Editor {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        self.frame(ctx)
+        self.frame(ctx);
+        #[cfg(target_arch = "wasm32")]
+        self.guard();
     }
 }
 
