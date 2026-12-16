@@ -1,0 +1,29 @@
+const assets = new Map([
+  ["/", "text/html; charset=utf-8"],
+  ["/index.html", "text/html; charset=utf-8"],
+  ["/ratipaint.js", "text/javascript; charset=utf-8"],
+  ["/ratipaint_bg.wasm", "application/wasm"],
+]);
+
+export default {
+  async fetch({ url, method }) {
+    const { host, pathname, protocol, search } = new URL(url);
+    const type = assets.get(pathname);
+    if (host !== "paint.rati.chat" || !type) return new Response(null, { status: 404 });
+    if (method !== "GET" && method !== "HEAD") {
+      return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
+    }
+    if (protocol !== "https:") {
+      return Response.redirect(`https://paint.rati.chat${pathname}${search}`, 308);
+    }
+
+    const origin = await fetch(`https://atimics.github.io/ratipaint${pathname}`, {
+      method,
+      redirect: "manual",
+    });
+    if (origin.status !== 200) return new Response(null, { status: 502 });
+    return new Response(origin.body, {
+      headers: { "Content-Type": type, "X-Content-Type-Options": "nosniff" },
+    });
+  },
+};
