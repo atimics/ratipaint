@@ -1,5 +1,7 @@
 mod engine;
 mod files;
+mod selection;
+mod tools;
 
 use eframe::egui::*;
 use engine::Doc;
@@ -39,17 +41,19 @@ enum Tool {
     Eraser,
     Fill,
     Pick,
-    Crop,
+    Select,
+    Move,
     Pan,
 }
 use Tool::*;
 
-const TOOLS: [(Tool, &str, Key); 6] = [
+const TOOLS: [(Tool, &str, Key); 7] = [
     (Brush, "Brush", Key::B),
     (Eraser, "Eraser", Key::E),
     (Fill, "Fill", Key::F),
     (Pick, "Pick", Key::I),
-    (Crop, "Crop", Key::C),
+    (Select, "Select", Key::C),
+    (Move, "Move", Key::M),
     (Pan, "Pan", Key::H),
 ];
 
@@ -83,6 +87,8 @@ struct Editor {
     texture: Option<TextureHandle>,
     checker: TextureHandle,
     fit: bool,
+    clipboard: Option<arboard::Clipboard>,
+    movement: Option<[i32; 2]>,
 }
 
 impl Editor {
@@ -129,6 +135,8 @@ impl Editor {
                 TextureOptions::NEAREST_REPEAT,
             ),
             fit: true,
+            clipboard: None,
+            movement: None,
         };
         if let Some(p) = path {
             app.open(p)
@@ -215,11 +223,12 @@ impl Editor {
         }
     }
 
+    fn image_dialog() -> FileDialog {
+        FileDialog::new().add_filter("Images", &["rpaint", "png", "jpeg", "jpg", "webp"])
+    }
+
     fn browse(&mut self) {
-        if let Some(p) = FileDialog::new()
-            .add_filter("Images", &["rpaint", "png", "jpeg", "jpg", "webp"])
-            .pick_file()
-        {
+        if let Some(p) = Self::image_dialog().pick_file() {
             self.request(Action::Open(p))
         }
     }
@@ -355,6 +364,7 @@ impl Editor {
             self.request(Action::Open(p));
             return;
         }
+        self.transfer(ctx);
         let pressed = |k| ctx.input(|i| i.key_pressed(k));
         if ctx.input(|i| i.modifiers.command) {
             let shift = ctx.input(|i| i.modifiers.shift);
@@ -403,17 +413,10 @@ impl Editor {
             return;
         }
         if let Some(rect) = self.crop {
-            ui.label(format!("{} × {} px", rect[2], rect[3]));
-            if ui.button("Apply crop").clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
-                self.edit(|d| d.crop(rect));
-                self.zoom = 0.;
-                self.tool = Brush
-            }
-            if ui.button("Cancel").clicked() {
-                self.crop = None
-            }
+            self.selection_bar(ui, rect);
             return;
         }
+        ui.spacing_mut().button_padding.x = 7.;
         if ui.button("New").clicked() {
             self.request(Action::New)
         }
@@ -429,6 +432,19 @@ impl Editor {
         }
         if ui.button("Export").on_hover_text("PNG or JPEG").clicked() {
             self.write(true, true);
+        }
+        let [w, h] = self.doc.size();
+        if engine::fits(w, h, self.doc.layers.len() + 1) {
+            if ui
+                .button("Place")
+                .on_hover_text("Add image as a layer")
+                .clicked()
+            {
+                self.place_file()
+            }
+            if ui.button("Paste").clicked() {
+                self.paste()
+            }
         }
         ui.separator();
         if !self.undo.is_empty() && ui.button("Undo").clicked() {
@@ -461,7 +477,7 @@ impl Editor {
 
     fn tools(&mut self, ui: &mut Ui) {
         for (tool, label, key) in TOOLS {
-            let (rect, r) = ui.allocate_exact_size(vec2(60., 59.), Sense::click());
+            let (rect, r) = ui.allocate_exact_size(vec2(60., 57.), Sense::click());
             if r.clicked() {
                 self.tool = tool;
                 self.crop = None
@@ -529,11 +545,35 @@ impl Editor {
                     line(&[(-10, 1), (6, 1)]);
                     ui.painter().circle_filled(pt(9., 7.), 2., ink);
                 }
-                Crop => {
-                    line(&[(-6, -11), (-6, 6), (11, 6)]);
-                    line(&[(-11, -6), (6, -6), (6, 11)])
+                Select => {
+                    for x in [-1, 1] {
+                        for y in [-1, 1] {
+                            line(&[(4 * x, 8 * y), (10 * x, 8 * y), (10 * x, 3 * y)]);
+                        }
+                    }
                 }
-                Pan => {
+                Pan => line(&[
+                    (-6, 7),
+                    (-11, -1),
+                    (-9, -3),
+                    (-5, 0),
+                    (-5, -8),
+                    (-2, -8),
+                    (-2, -2),
+                    (-2, -10),
+                    (1, -10),
+                    (1, -2),
+                    (1, -8),
+                    (4, -8),
+                    (4, -1),
+                    (4, -5),
+                    (7, -5),
+                    (7, 4),
+                    (4, 10),
+                    (-4, 10),
+                    (-6, 7),
+                ]),
+                Move => {
                     for d in [-1, 1] {
                         line(&[(4 * d, -4), (9 * d, 0), (4 * d, 4)]);
                         line(&[(-4, 4 * d), (0, 9 * d), (4, 4 * d)])
@@ -703,7 +743,7 @@ impl Editor {
                 self.color = [r, g, b];
                 self.tool = Brush;
             }
-            Crop => {
+            Select => {
                 let [x, y] = *self.last.get_or_insert(at);
                 let a = at[0].clamp(0, w as i32 - 1);
                 let b = at[1].clamp(0, h as i32 - 1);
@@ -716,6 +756,7 @@ impl Editor {
             }
             Pan => {}
             _ if !self.doc.layers[self.doc.active].visible => self.status = "Layer hidden".into(),
+            Move => self.move_layer(at, start),
             Fill => self.edit(|d| d.fill(at, color)),
             Brush | Eraser => {
                 if start {
@@ -813,6 +854,8 @@ impl Editor {
         if hover {
             ui.ctx().set_cursor_icon(if pan {
                 CursorIcon::Grab
+            } else if self.tool == Move {
+                CursorIcon::Move
             } else {
                 CursorIcon::Crosshair
             });
