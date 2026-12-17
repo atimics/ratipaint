@@ -434,19 +434,8 @@ impl Editor {
         });
         for (key, modifiers) in keys {
             if modifiers.command || modifiers.ctrl {
-                match key {
-                    Key::Z => self.run(if modifiers.shift {
-                        Cmd::Redo
-                    } else {
-                        Cmd::Undo
-                    }),
-                    Key::K => self.run(Cmd::Search),
-                    Key::O => self.run(Cmd::Open),
-                    Key::N => self.run(Cmd::New),
-                    Key::S => self.run(Cmd::Save(modifiers.shift)),
-                    Key::E => self.run(Cmd::Export(modifiers.shift)),
-                    Key::Num0 => self.run(Cmd::Fit),
-                    _ => {}
+                if let Some(cmd) = Cmd::from_key(key, modifiers.shift) {
+                    self.run(cmd);
                 }
             } else {
                 if let Some((tool, _, _)) = TOOLS.iter().find(|(_, _, k)| *k == key) {

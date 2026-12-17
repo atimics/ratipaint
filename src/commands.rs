@@ -50,6 +50,55 @@ pub(super) enum Cmd {
 }
 use Cmd::*;
 
+const SHORTCUTS: &[(Cmd, Key, bool)] = &[
+    (Search, Key::K, false),
+    (Open, Key::O, false),
+    (New, Key::N, false),
+    (Save(false), Key::S, false),
+    (Save(true), Key::S, true),
+    (Export(false), Key::E, false),
+    (Export(true), Key::E, true),
+    (Undo, Key::Z, false),
+    (Redo, Key::Z, true),
+    (Redo, Key::Y, false),
+    (Fit, Key::Num0, false),
+];
+
+impl Cmd {
+    pub(super) fn from_key(key: Key, shift: bool) -> Option<Self> {
+        SHORTCUTS
+            .iter()
+            .find(|(_, k, s)| *k == key && *s == shift)
+            .map(|&(cmd, _, _)| cmd)
+    }
+
+    pub(super) fn shortcut(self, ui: &Ui) -> String {
+        if let PickTool(t) = self
+            && let Some((_, _, key)) = TOOLS.iter().find(|(tool, _, _)| *tool == t)
+        {
+            return key.name().into();
+        }
+        match self {
+            Crop => return "Enter".into(),
+            Deselect => return "Esc".into(),
+            _ => {}
+        }
+        let Some(&(_, key, shift)) = SHORTCUTS.iter().find(|(cmd, _, _)| *cmd == self) else {
+            return String::new();
+        };
+        let modifiers = Modifiers {
+            shift,
+            ..Modifiers::COMMAND
+        };
+        ui.ctx()
+            .format_shortcut(&KeyboardShortcut::new(modifiers, key))
+    }
+
+    pub(super) fn hint(self, ui: &Ui, label: &str) -> String {
+        format!("{label}  ·  {}", self.shortcut(ui))
+    }
+}
+
 const ITEMS: &[(Cmd, &str, &str)] = &[
     (
         Panel(Tab::Photo),
@@ -62,7 +111,11 @@ const ITEMS: &[(Cmd, &str, &str)] = &[
         "Design",
         "text watermark border frame gradient collage",
     ),
-    (Panel(Tab::Paint), "Paint & layers", "color swatches"),
+    (
+        Panel(Tab::Paint),
+        "Paint & layers",
+        "color swatches hex rgb opacity",
+    ),
     (Panel(Tab::Batch), "Batch export", "zip convert sizes"),
     #[cfg(target_arch = "wasm32")]
     (Panel(Tab::Ai), "AI", "model generate edit"),
@@ -273,8 +326,34 @@ impl Editor {
     }
 
     pub(super) fn search_button(&mut self, ui: &mut Ui, mobile: bool) {
-        let (rect, res) =
-            ui.allocate_exact_size(vec2(if mobile { 28. } else { 81. }, 30.), Sense::click());
+        let wide = !mobile && ui.ctx().screen_rect().width() >= 1080.;
+        let width = if mobile {
+            30.
+        } else if wide {
+            134.
+        } else {
+            81.
+        };
+        let (rect, res) = ui.allocate_exact_size(vec2(width, 30.), Sense::click());
+        ui.painter()
+            .rect_filled(rect, 6., if self.search.open { SELECTED } else { BG });
+        ui.painter().rect_stroke(
+            rect,
+            6.,
+            (1., if res.hovered() { ACCENT } else { LINE }),
+            StrokeKind::Inside,
+        );
+        if wide {
+            let badge = Rect::from_center_size(rect.right_center() - vec2(29., 0.), vec2(46., 20.));
+            ui.painter().rect_filled(badge, 4., SURFACE);
+            ui.painter().text(
+                badge.center(),
+                Align2::CENTER_CENTER,
+                Cmd::Search.shortcut(ui),
+                FontId::proportional(11.),
+                TEXT,
+            );
+        }
         let ink = if self.search.open || res.hovered() {
             ACCENT
         } else {
@@ -294,7 +373,7 @@ impl Editor {
             );
         }
         if res
-            .on_hover_text("Search commands · Ctrl/Cmd + K")
+            .on_hover_text(Cmd::Search.hint(ui, "Search commands"))
             .clicked()
         {
             if self.search.open {
@@ -357,10 +436,14 @@ impl Editor {
             } else {
                 RichText::new(label)
             };
+            let shortcut = cmd.shortcut(ui);
+            let shortcut = if shortcut.is_empty() { " " } else { &shortcut };
             if ui
                 .add_sized(
                     [ui.available_width(), 30.],
-                    Button::new(text).selected(i == *index),
+                    Button::new(text)
+                        .selected(i == *index)
+                        .shortcut_text(RichText::new(shortcut).color(MUTED).size(12.)),
                 )
                 .clicked()
             {

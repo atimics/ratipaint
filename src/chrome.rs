@@ -19,11 +19,40 @@ fn logo(ui: &mut Ui) {
     ui.add_space(10.);
 }
 
-fn history_icon(ui: &mut Ui, undo: bool) -> bool {
-    let (rect, r) = ui.allocate_exact_size(vec2(30., ui.spacing().interact_size.y), Sense::click());
-    let ink = if r.hovered() { ACCENT } else { TEXT };
+fn history_icon(ui: &mut Ui, cmd: Cmd, enabled: bool, wide: bool) -> bool {
+    let undo = cmd == Cmd::Undo;
+    let label = if undo { "Undo" } else { "Redo" };
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, r) = ui.allocate_exact_size(
+        vec2(if wide { 68. } else { 30. }, ui.spacing().interact_size.y),
+        sense,
+    );
+    let ink = if !enabled {
+        MUTED
+    } else if r.hovered() {
+        ACCENT
+    } else {
+        TEXT
+    };
+    if enabled {
+        ui.painter()
+            .rect_filled(rect, 5., if r.hovered() { SELECTED } else { SURFACE });
+    }
+    if wide {
+        ui.painter().text(
+            rect.left_center() + vec2(29., 0.),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(13.),
+            ink,
+        );
+    }
     let sign = if undo { 1. } else { -1. };
-    let p = |x: f32, y| rect.center() + vec2(x * sign, y);
+    let p = |x: f32, y| rect.left_center() + vec2(15. + x * sign, y);
     for points in [
         vec![p(-3., -8.), p(-8., -3.), p(-3., 2.)],
         vec![
@@ -39,25 +68,16 @@ fn history_icon(ui: &mut Ui, undo: bool) -> bool {
     ] {
         ui.painter().add(Shape::line(points, Stroke::new(1.7, ink)));
     }
-    r.on_hover_text(if undo {
-        "Undo  ·  Cmd/Ctrl + Z"
-    } else {
-        "Redo  ·  Cmd/Ctrl + Shift + Z"
-    })
-    .clicked()
+    r.on_hover_text(cmd.hint(ui, label)).clicked()
 }
 
 impl Editor {
     fn history_bar(&mut self, ui: &mut Ui) {
-        if self.undo.is_empty() {
-            if !self.redo.is_empty() {
-                ui.add_space(36.)
+        let wide = ui.ctx().screen_rect().width() >= 1080.;
+        for cmd in [Cmd::Undo, Cmd::Redo] {
+            if history_icon(ui, cmd, self.available(cmd), wide) {
+                self.run(cmd);
             }
-        } else if history_icon(ui, true) {
-            self.run(Cmd::Undo)
-        }
-        if !self.redo.is_empty() && history_icon(ui, false) {
-            self.run(Cmd::Redo)
         }
     }
 
@@ -69,7 +89,14 @@ impl Editor {
     }
 
     pub(super) fn header(&mut self, ui: &mut Ui, mobile: bool) {
-        ui.spacing_mut().button_padding = vec2(if mobile { 7. } else { 10. }, 6.);
+        ui.spacing_mut().button_padding = vec2(
+            if mobile {
+                if self.has_copy() { 4. } else { 7. }
+            } else {
+                10.
+            },
+            6.,
+        );
         ui.spacing_mut().interact_size.y = 30.;
         if mobile {
             if ui
@@ -86,10 +113,18 @@ impl Editor {
             self.action_bar(ui);
             return;
         }
-        if ui.button("New").clicked() {
+        if ui
+            .button("New")
+            .on_hover_text(Cmd::New.hint(ui, "New canvas"))
+            .clicked()
+        {
             self.run(Cmd::New)
         }
-        if ui.button("Open").clicked() {
+        if ui
+            .button("Open")
+            .on_hover_text(Cmd::Open.hint(ui, "Open a project or image"))
+            .clicked()
+        {
             self.run(Cmd::Open)
         }
         let [w, h] = self.doc.size();
@@ -107,11 +142,9 @@ impl Editor {
         }
         self.search_button(ui, mobile);
         if !mobile {
-            if !self.undo.is_empty() || !self.redo.is_empty() {
-                ui.add_space(4.);
-                ui.separator();
-                self.history_bar(ui);
-            }
+            ui.add_space(4.);
+            ui.separator();
+            self.history_bar(ui);
             let available = ui.available_rect_before_wrap();
             let room = available.width() - 260.;
             if room > 150. {
@@ -122,7 +155,7 @@ impl Editor {
                     TEXT,
                 );
                 let half = title.size().x / 2.;
-                let center = ui.ctx().screen_rect().center().x;
+                let center = clip.center().x;
                 let x = if title.size().x + 26. < room {
                     center.clamp(clip.left() + half + 16., clip.right() - half - 8.)
                 } else {
@@ -148,27 +181,29 @@ impl Editor {
             .fill(ACCENT);
             if ui
                 .add(save)
-                .on_hover_text(if cfg!(target_arch = "wasm32") {
-                    "Download .rpaint"
-                } else {
-                    "Shift + click for Save As"
-                })
+                .on_hover_text(Cmd::Save(false).hint(
+                    ui,
+                    if cfg!(target_arch = "wasm32") {
+                        "Download a layered .rpaint project"
+                    } else {
+                        "Save layers as .rpaint (Shift + click for Save As)"
+                    },
+                ))
                 .clicked()
             {
                 self.run(Cmd::Save(ui.input(|i| i.modifiers.shift)));
             }
-            if cfg!(target_arch = "wasm32") {
-                if ui.button("JPG").on_hover_text("Export JPEG").clicked() {
-                    self.run(Cmd::Export(true));
+            for (jpg, fmt, tip) in [
+                (true, "JPG", "Export JPEG · white background"),
+                (false, "PNG", "Export PNG · keep transparency"),
+            ] {
+                let cmd = Cmd::Export(jpg);
+                if ui.button(fmt).on_hover_text(cmd.hint(ui, tip)).clicked() {
+                    self.run(cmd);
                 }
-                if ui.button("PNG").on_hover_text("Export PNG").clicked() {
-                    self.run(Cmd::Export(false));
-                }
-                if !mobile {
-                    ui.colored_label(MUTED, "Export");
-                }
-            } else if ui.button("Export").on_hover_text("PNG or JPEG").clicked() {
-                self.run(Cmd::Export(false));
+            }
+            if !mobile {
+                ui.colored_label(MUTED, "Export");
             }
         };
         if mobile {
@@ -182,7 +217,7 @@ impl Editor {
         ui.spacing_mut().slider_width = if mobile { 69. } else { 104. };
         ui.spacing_mut().button_padding.x = 7.;
         if let Some(rect) = self.crop {
-            if self.search.open {
+            if self.search.open || ui.ctx().wants_keyboard_input() {
                 ui.label(format!("Selection {} × {} px", rect[2], rect[3]));
             } else {
                 self.selection_bar(ui, rect);
@@ -209,18 +244,17 @@ impl Editor {
             }
         }
         if matches!(self.tool, Brush | Eraser) {
-            if !mobile {
-                ui.label("Size");
-            }
+            ui.label("Size");
             ui.add(
                 Slider::new(&mut self.size, 1..=512)
                     .logarithmic(true)
                     .suffix(" px"),
-            );
+            )
+            .on_hover_text("Brush size  ·  [ and ]");
         }
         if matches!(self.tool, Brush | Eraser | Fill) {
-            ui.label("Alpha");
-            ui.add(Slider::new(&mut self.strength, 1..=255));
+            ui.label("Opacity");
+            ui.add(paint::opacity(&mut self.strength, 1));
         }
         let mut transform = |ui: &mut Ui| {
             if ui.button("Resize").clicked() {
@@ -253,6 +287,9 @@ impl Editor {
             }
         };
         if mobile {
+            if ui.available_width() < 300. {
+                ui.end_row();
+            }
             transform(ui)
         } else {
             ui.with_layout(Layout::right_to_left(Align::Center), transform);
@@ -262,7 +299,11 @@ impl Editor {
     pub(super) fn footer(&mut self, ui: &mut Ui, mobile: bool) {
         ui.spacing_mut().button_padding = vec2(6., 3.);
         ui.spacing_mut().interact_size.y = 23.;
-        if ui.button("Fit").clicked() {
+        if ui
+            .button("Fit")
+            .on_hover_text(Cmd::Fit.hint(ui, "Fit canvas to window"))
+            .clicked()
+        {
             self.run(Cmd::Fit)
         }
         if ui.button("100%").clicked() {
