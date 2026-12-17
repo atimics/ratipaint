@@ -1,4 +1,4 @@
-import { asset } from "./cache.mjs";
+import { asset, threads } from "./cache.mjs";
 
 const base = "https://huggingface.co/utkucoban/NanoDiffuser/resolve/1ddd730293a25d47a4393a372c21c18f00c16dfa/";
 const runtime = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.24.3/dist/";
@@ -68,7 +68,7 @@ async function generate(prompt) {
   const entry = await script("ort.webgpu.min.mjs");
   const ort = await import(entry);
   URL.revokeObjectURL(entry);
-  ort.env.wasm.numThreads = 1;
+  ort.env.wasm.numThreads = gpu ? 1 : threads();
   ort.env.wasm.wasmPaths = {mjs: await script("ort-wasm-simd-threaded.asyncify.mjs")};
   ort.env.wasm.wasmBinary = await load("ort-wasm-simd-threaded.asyncify.wasm");
   async function run(name, feeds, label) {

@@ -30,6 +30,8 @@ export default {
     return new Response(origin.body, {
       headers: {
         "Content-Type": type,
+        "Cross-Origin-Opener-Policy": "same-origin",
+        "Cross-Origin-Embedder-Policy": "require-corp",
         "X-Content-Type-Options": "nosniff",
         "Cache-Control": versioned ? "public, max-age=31536000, immutable" : "no-cache, no-transform",
       },

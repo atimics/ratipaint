@@ -1,4 +1,4 @@
-import { asset } from "./cache.mjs";
+import { asset, threads } from "./cache.mjs";
 
 const runtime = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/";
 const models =
@@ -16,7 +16,7 @@ const files = {
   ],
   wasm: [
     runtime + "ort-wasm-simd-threaded.wasm",
-    "71aef04959c5c1b6de461b6538e2058e306610034a85aad2742d0c7fd4533fe4",
+    "blocks:52489c4ef1241e595d032043c927cd8ee7bb04c5208b813a91775df17b627ba2",
     11210254,
   ],
   cutout: [
@@ -26,7 +26,7 @@ const files = {
   ],
   heal: [
     models + "migan_pipeline_v2.onnx",
-    "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b",
+    "blocks:c788c006f2de4acc2726efb6e7d5a9309e5d8b7c5dee76402ca77ec5e0e02280",
     28079181,
   ],
   upscale: [
@@ -55,12 +55,14 @@ async function load(task) {
   const moduleURL = script(entry);
   const loaderURL = script(loader);
   const wasmURL = URL.createObjectURL(new Blob([wasm], { type: "application/wasm" }));
+  wasm.buffer.transfer?.(0);
   try {
     const ort = await import(moduleURL);
-    ort.env.wasm.numThreads = 1;
+    ort.env.wasm.numThreads = threads();
     ort.env.wasm.wasmPaths = { mjs: loaderURL, wasm: wasmURL };
     status("Running " + names[task]);
     const session = await ort.InferenceSession.create(weights, { executionProviders: ["wasm"] });
+    weights.buffer.transfer?.(0);
     return { session, Tensor: ort.Tensor };
   } finally {
     URL.revokeObjectURL(moduleURL);
@@ -82,88 +84,25 @@ function sample(data, w, h, x, y, stride = 1, start = 0) {
   return (data[a] * (1 - t) + data[b] * t) * (1 - u) + (data[a + dy] * (1 - t) + data[b + dy] * t) * u;
 }
 
-async function cutout({ width, height, pixels }, { session, Tensor }) {
-  const n = 320,
-    area = n * n;
-  const input = new Float32Array(3 * area);
-  const mean = [0.485, 0.456, 0.406],
-    std = [0.229, 0.224, 0.225];
-  for (let y = 0; y < n; y++) {
-    for (let x = 0; x < n; x++) {
-      const sx = ((x + 0.5) * width) / n - 0.5,
-        sy = ((y + 0.5) * height) / n - 0.5;
-      const alpha = sample(pixels, width, height, sx, sy, 4, 3) / 255;
-      for (let c = 0; c < 3; c++) {
-        const v = sample(pixels, width, height, sx, sy, 4, c) / 255;
-        input[c * area + y * n + x] = (alpha * v + 1 - alpha - mean[c]) / std[c];
-      }
-    }
-  }
+async function cutout({ pixels }, { session, Tensor }) {
+  const input = new Float32Array(pixels.buffer, pixels.byteOffset, 3 * 320 * 320);
   const [name] = session.outputNames;
-  const feed = { [session.inputNames[0]]: new Tensor("float32", input, [1, 3, n, n]) };
+  const feed = { [session.inputNames[0]]: new Tensor("float32", input, [1, 3, 320, 320]) };
   const mask = (await session.run(feed, [name]))[name].data;
-  let low = 1,
-    high = 0;
-  for (const v of mask) {
-    low = Math.min(low, v);
-    high = Math.max(high, v);
-  }
-  if (!(high - low > 0.1)) throw new Error("No distinct subject found.");
-  let retained = 0;
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const v = sample(mask, n, n, ((x + 0.5) * n) / width - 0.5, ((y + 0.5) * n) / height - 0.5);
-      const i = (y * width + x) * 4 + 3;
-      pixels[i] = byte(pixels[i] * clamp(((v - low) / (high - low) - 0.035) / 0.93, 1));
-      retained += pixels[i];
-    }
-  }
-  if (!retained) throw new Error("No visible subject found.");
-  return { width, height, pixels };
+  if (!(mask instanceof Float32Array) || mask.length !== 320 * 320)
+    throw Error("Invalid cutout mask.");
+  return new Uint8Array(mask.buffer, mask.byteOffset, mask.byteLength);
 }
 
-async function heal({ width, height, pixels, selection }, { session, Tensor }) {
-  const [x, y, w, h] = selection;
-  const side = Math.max(384, Math.max(w, h) * 2);
-  const cw = Math.min(width, side),
-    ch = Math.min(height, side);
-  const left = clamp(x - Math.floor((cw - w) / 2), width - cw);
-  const top = clamp(y - Math.floor((ch - h) / 2), height - ch);
-  const scale = Math.min(1, 1024 / Math.max(cw, ch));
-  const cols = Math.max(1, Math.round(cw * scale)),
-    rows = Math.max(1, Math.round(ch * scale));
-  const area = cols * rows;
-  const rgb = new Uint8Array(area * 3);
-  const known = new Uint8Array(area).fill(255);
-  const x0 = Math.floor(((x - left) * cols) / cw),
-    y0 = Math.floor(((y - top) * rows) / ch);
-  const x1 = Math.ceil(((x + w - left) * cols) / cw),
-    y1 = Math.ceil(((y + h - top) * rows) / ch);
-  if ((x1 - x0) * (y1 - y0) === area) throw new Error("Leave more context outside the selection.");
-  for (let j = 0; j < rows; j++) {
-    if (j >= y0 && j < y1) known.fill(0, j * cols + x0, j * cols + x1);
-    for (let i = 0; i < cols; i++) {
-      const sx = left + ((i + 0.5) * cw) / cols - 0.5,
-        sy = top + ((j + 0.5) * ch) / rows - 0.5;
-      for (let c = 0; c < 3; c++) {
-        rgb[c * area + j * cols + i] = byte(sample(pixels, width, height, sx, sy, 4, c));
-      }
-    }
-  }
+async function heal({ width, height, pixels }, { session, Tensor }) {
+  const end = width * height * 3;
   const { result } = await session.run({
-    image: new Tensor("uint8", rgb, [1, 3, rows, cols]),
-    mask: new Tensor("uint8", known, [1, 1, rows, cols]),
+    image: new Tensor("uint8", pixels.subarray(0, end), [1, 3, height, width]),
+    mask: new Tensor("uint8", pixels.subarray(end), [1, 1, height, width]),
   });
-  for (let j = y; j < y + h; j++) {
-    for (let i = x; i < x + w; i++) {
-      const sx = ((i - left + 0.5) * cols) / cw - 0.5,
-        sy = ((j - top + 0.5) * rows) / ch - 0.5;
-      for (let c = 0; c < 3; c++) {
-        pixels[(j * width + i) * 4 + c] = byte(sample(result.data, cols, rows, sx, sy, 1, c * area));
-      }
-    }
-  }
-  return { width, height, pixels };
+  if (!(result.data instanceof Uint8Array) || result.data.length !== end)
+    throw Error("Invalid repair result.");
+  return result.data;
 }
 
 async function upscale({ width, height, pixels }, { session, Tensor }) {
@@ -211,49 +150,35 @@ async function upscale({ width, height, pixels }, { session, Tensor }) {
       output.dispose();
     }
   }
-  return { width: width * 2, height: height * 2, pixels: result };
+  return result;
 }
 
 const operations = { cutout, heal, upscale };
-function validate({ task, width, height, pixels, selection }) {
-  const max = task === "upscale" ? 4096 : 8192;
-  if (
-    typeof task !== "string" ||
-    !Object.hasOwn(operations, task) ||
-    ![width, height].every((n) => Number.isInteger(n) && n > 0 && n <= max) ||
-    width * height > (task === "upscale" ? 2097152 : 16777216) ||
-    !(pixels instanceof Uint8Array) ||
-    pixels.length !== width * height * 4
-  ) {
-    throw new Error("Unsupported image size for local editing.");
-  }
-  if (task === "heal") {
-    const [x, y, w, h] = selection ?? [];
-    if (
-      ![x, y, w, h].every(Number.isInteger) ||
-      x < 0 ||
-      y < 0 ||
-      w < 1 ||
-      h < 1 ||
-      x + w > width ||
-      y + h > height ||
-      (w === width && h === height)
-    ) {
-      throw new Error("Select an object with some space around it.");
-    }
-  }
+function validate({ task, width, height, pixels }) {
+  if (typeof task !== "string" || !Object.hasOwn(operations, task) ||
+      ![width, height].every(n => Number.isInteger(n) && n > 0 && n <= 4096) ||
+      !(pixels instanceof Uint8Array) ||
+      (task === "cutout" && (width !== 320 || height !== 320 || pixels.byteOffset % 4)) ||
+      (task === "heal" && Math.max(width, height) > 1024) ||
+      (task === "upscale" && width * height > 2097152) ||
+      pixels.length !== width * height * (task === "cutout" ? 12 : 4))
+    throw Error("Unsupported image size for local editing.");
 }
 
 let running = false;
 self.onmessage = async ({ data }) => {
   if (running) return;
   running = true;
-  let model;
   try {
     validate(data);
-    model = await load(data.task);
-    const result = await operations[data.task](data, model);
-    postMessage(result, [result.pixels.buffer]);
+    const model = await load(data.task);
+    let pixels;
+    try {
+      pixels = await operations[data.task](data, model);
+    } finally {
+      await model.session.release();
+    }
+    postMessage({ pixels }, [pixels.buffer]);
   } catch (e) {
     const error =
       e instanceof TypeError
@@ -263,7 +188,6 @@ self.onmessage = async ({ data }) => {
           : "Local inference failed. Try a smaller image.";
     postMessage({ error });
   } finally {
-    await model?.session.release();
     running = false;
   }
 };

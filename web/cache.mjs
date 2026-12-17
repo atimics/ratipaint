@@ -1,3 +1,9 @@
+export function threads() {
+  if (!globalThis.crossOriginIsolated || typeof SharedArrayBuffer === "undefined" || typeof Worker === "undefined") return 1;
+  const cores = navigator.hardwareConcurrency || 2;
+  return Math.max(1, Math.min(4, Math.floor(cores / 2)));
+}
+
 const partSize = 64 * 1024 * 1024;
 
 async function read(response, bytes) {

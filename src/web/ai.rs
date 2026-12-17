@@ -1,5 +1,7 @@
 use super::*;
+use crate::inference;
 use image::RgbaImage;
+use js_sys::Float32Array;
 use std::sync::Weak;
 use std::time::Duration;
 
@@ -10,15 +12,7 @@ extern "C" {
     #[wasm_bindgen(js_namespace = RatiAI)]
     fn command(action: &str);
     #[wasm_bindgen(js_namespace = RatiAI)]
-    fn run(
-        task: &str,
-        w: u32,
-        h: u32,
-        pixels: Uint8Array,
-        selection: js_sys::Uint32Array,
-        prompt: &str,
-        model: &str,
-    );
+    fn run(task: &str, w: u32, h: u32, pixels: Uint8Array, prompt: &str, model: &str);
     #[wasm_bindgen(js_namespace = RatiAI)]
     fn take() -> Option<Uint8Array>;
 }
@@ -28,6 +22,51 @@ struct Job {
     source: Weak<RgbaImage>,
     revision: u64,
     size: [u32; 2],
+    input: Input,
+}
+
+enum Input {
+    Cutout(Arc<RgbaImage>),
+    Repair(Arc<RgbaImage>, [u32; 4]),
+    Image,
+}
+
+impl Input {
+    fn result(
+        self,
+        data: Uint8Array,
+        size: [u32; 2],
+        cloud: bool,
+    ) -> Result<RgbaImage, &'static str> {
+        let [w, h] = size;
+        match self {
+            Self::Cutout(src) => {
+                if data.length() != 320 * 320 * 4 || !data.byte_offset().is_multiple_of(4) {
+                    return Err("Invalid cutout mask.");
+                }
+                let mask = Float32Array::new_with_byte_offset_and_length(
+                    &data.buffer(),
+                    data.byte_offset(),
+                    320 * 320,
+                );
+                inference::apply_cutout(&src, &mask.to_vec())
+            }
+            Self::Repair(src, rect) => inference::apply_heal(&src, rect, &data.to_vec()),
+            Self::Image if cloud => files::decode_limited(
+                std::path::Path::new("Result.png"),
+                &data.to_vec(),
+                16 * 1024 * 1024,
+            )
+            .map(Doc::into_pixels)
+            .map_err(|_| "Invalid image result"),
+            Self::Image => {
+                if data.length() != w * h * 4 {
+                    return Err("Invalid image result");
+                }
+                RgbaImage::from_raw(w, h, data.to_vec()).ok_or("Invalid image result")
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -65,25 +104,55 @@ impl Editor {
         let ai = &mut self.web.ai;
         let src = &self.doc.layers[self.doc.active].pixels;
         let [w, h] = self.doc.size();
-        let pixels =
-            if matches!(task, "cutout" | "heal" | "upscale") || (task == "cloud" && ai.include) {
-                Uint8Array::from(src.as_raw().as_slice())
-            } else {
-                Uint8Array::new_with_length(0)
-            };
-        let selection = js_sys::Uint32Array::from(self.crop.as_slice().as_flattened());
+        let layer = || {
+            (
+                Uint8Array::from(src.as_raw().as_slice()),
+                Input::Image,
+                [w, h],
+            )
+        };
+        let (pixels, input, [cols, rows]) = match task {
+            "cutout" => {
+                let values = Float32Array::from(inference::cutout(src).as_slice());
+                (
+                    Uint8Array::new(&values.buffer()),
+                    Input::Cutout(src.clone()),
+                    [320, 320],
+                )
+            }
+            "heal" => {
+                let Some(rect) = self.crop else { return };
+                let (data, size) = match inference::heal(src, rect) {
+                    Ok(v) => v,
+                    Err(message) => {
+                        self.status = message.into();
+                        command("reset");
+                        return;
+                    }
+                };
+                (
+                    Uint8Array::from(data.as_slice()),
+                    Input::Repair(src.clone(), rect),
+                    size,
+                )
+            }
+            "upscale" => layer(),
+            "cloud" if ai.include => layer(),
+            _ => (Uint8Array::new_with_length(0), Input::Image, [w, h]),
+        };
         ai.job = Some(Job {
             task,
             source: Arc::downgrade(src),
             revision: self.rev,
             size: [w, h],
+            input,
         });
         let text = match task {
             "generate" => &ai.prompt,
             "cloud" => &ai.cloud_prompt,
             _ => "",
         };
-        run(task, w, h, pixels, selection, text, &info("model"));
+        run(task, cols, rows, pixels, text, &info("model"));
         self.web.ctx.request_repaint();
     }
 
@@ -92,7 +161,7 @@ impl Editor {
             return;
         }
         if !info("busy").is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(110));
+            ctx.request_repaint_after(Duration::from_millis(50));
             return;
         }
         let Some(job) = self.web.ai.job.take() else {
@@ -113,18 +182,13 @@ impl Editor {
             "upscale" => [2 * w, 2 * h],
             _ => [w, h],
         };
-        let bytes = data.to_vec();
-        let image = if job.task == "cloud" {
-            files::decode_limited(std::path::Path::new("Result.png"), &bytes, 16 * 1024 * 1024)
-                .ok()
-                .map(Doc::into_pixels)
-        } else {
-            RgbaImage::from_raw(x, y, bytes)
-        };
-        let Some(image) = image else {
-            self.status = "Invalid image result".into();
-            command("reset");
-            return;
+        let image = match job.input.result(data, [x, y], job.task == "cloud") {
+            Ok(img) => img,
+            Err(message) => {
+                self.status = message.into();
+                command("reset");
+                return;
+            }
         };
         if !same {
             self.web.ai.result = Some(image);

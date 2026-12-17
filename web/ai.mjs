@@ -73,7 +73,7 @@ export function take() {
   return result;
 }
 
-export async function run(task, width, height, rgba, selection, prompt, model) {
+export async function run(task, width, height, rgba, prompt, model) {
   if (job || output) return;
   const current = {task, abort:new AbortController()};
   job = current;
@@ -112,7 +112,7 @@ export async function run(task, width, height, rgba, selection, prompt, model) {
           else reject(Error(data.error || "No image returned"));
         };
         worker.onerror = () => reject(Error("Cannot start the local model. Reload and try again."));
-        worker.postMessage({task,width,height,pixels:rgba,selection:selection.length ? Array.from(selection) : null,prompt}, [rgba.buffer]);
+        worker.postMessage({task,width,height,pixels:rgba,prompt}, [rgba.buffer]);
       });
       if (current !== job) return;
       output = pixels;
