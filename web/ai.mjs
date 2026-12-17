@@ -2,6 +2,7 @@ import * as router from "./router.mjs";
 
 const cacheName = "ratipaint-models-v1";
 const state = { status:"", price:"", name:"", stored:"", ready:false };
+let cpuReleasedAt = 0;
 let worker, job, output, catalog = [], available = [], index = 0, edit = false;
 
 export function info(key) {
@@ -32,13 +33,18 @@ async function select(delta) {
   if (available[index] === model) state.price = price;
 }
 
+function stopWorker() {
+  worker?.terminate();
+  if (job?.threadedGeneration) cpuReleasedAt = Date.now() + 2000;
+  worker = job = null;
+}
+
 export function command(action) {
   switch (action) {
     case "cancel":
       if (job?.task === "connect") router.disconnect();
       job?.abort.abort();
-      worker?.terminate();
-      worker = job = null;
+      stopWorker();
       state.status = "Canceled";
       storage();
       break;
@@ -107,12 +113,13 @@ export async function run(task, width, height, rgba, prompt, model) {
         current.abort.signal.onabort = () => reject(Error("Canceled"));
         worker.onmessage = ({data}) => {
           if (current !== job) return;
+          if (data.threadedGeneration) current.threadedGeneration = true;
           if (data.status) state.status = data.status;
           else if (data.pixels instanceof Uint8Array || data.pixels instanceof Uint8ClampedArray) resolve(data.pixels);
           else reject(Error(data.error || "No image returned"));
         };
         worker.onerror = () => reject(Error("Cannot start the local model. Reload and try again."));
-        worker.postMessage({task,width,height,pixels:rgba,prompt}, [rgba.buffer]);
+        worker.postMessage({task,width,height,pixels:rgba,prompt,cpuReleasedAt}, [rgba.buffer]);
       });
       if (current !== job) return;
       output = pixels;
@@ -122,8 +129,7 @@ export async function run(task, width, height, rgba, prompt, model) {
     if (current === job) state.status = error.message?.slice(0,150) || "Could not complete the request";
   } finally {
     if (current === job) {
-      worker?.terminate();
-      worker = job = null;
+      stopWorker();
       storage();
     }
   }

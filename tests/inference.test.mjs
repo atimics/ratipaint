@@ -33,3 +33,44 @@ test("inference stays single threaded without isolation or nested workers", t =>
   set("Worker", undefined);
   assert.equal(threads(), 1);
 });
+
+test("worker modules initialize and reject malformed image tensors", async t => {
+  const messages = [];
+  globalThis.self = {};
+  globalThis.postMessage = value => messages.push(value);
+  t.after(() => {
+    delete globalThis.self;
+    delete globalThis.postMessage;
+  });
+  await import("../web/generate.mjs");
+  assert.equal(typeof self.onmessage, "function");
+  await import("../web/local.mjs");
+  for (const task of ["cutout","heal","upscale"]) {
+    await self.onmessage({data:{task,width:320,height:320,pixels:new Uint8Array(8)}});
+    assert.match(messages.pop().error, /Unsupported image size/);
+  }
+});
+
+test("only a threaded generation schedules a cleanup window on the following run", async t => {
+  const ai = await import("../web/ai.mjs");
+  const jobs = [];
+  const original = globalThis.Worker;
+  t.after(() => {
+    if (original === undefined) delete globalThis.Worker;
+    else globalThis.Worker = original;
+  });
+  globalThis.Worker = class {
+    postMessage(data) {
+      jobs.push(data);
+      this.onmessage({data:{status:"Running",threadedGeneration:jobs.length === 1}});
+      this.onmessage({data:{pixels:new Uint8Array(4)}});
+    }
+    terminate() {}
+  };
+  t.mock.method(Date, "now", () => 5000);
+  for (let i=0; i<3; i++) {
+    await ai.run("generate", 1, 1, new Uint8Array(), "test", "");
+    assert.equal(ai.take().length, 4);
+  }
+  assert.deepEqual(jobs.map(j => j.cpuReleasedAt), [0, 7000, 7000]);
+});

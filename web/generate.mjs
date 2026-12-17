@@ -55,20 +55,26 @@ function tokenize(prompt, {model, pre_tokenizer}) {
   return ids;
 }
 
-async function generate(prompt) {
+async function generate(prompt, cpuReleasedAt = 0) {
   const adapter = await navigator.gpu?.requestAdapter().catch(() => null);
   if (!globalThis.Float16Array)
     throw Error("Update your browser for float16 support.");
   const status = status => postMessage({status});
   const gpu = adapter?.features.has("shader-f16");
-  status(gpu ? "Loading WebGPU runtime" : "Loading CPU runtime");
+  const threadCount = gpu ? 1 : threads();
+  const wait = Math.min(2000, cpuReleasedAt - Date.now());
+  if (threadCount > 1 && wait > 0) {
+    status("Releasing previous model");
+    await new Promise(resolve => setTimeout(resolve, wait));
+  }
+  postMessage({status:gpu ? "Loading WebGPU runtime" : "Loading CPU runtime", threadedGeneration:threadCount > 1});
   async function script(name) {
     return URL.createObjectURL(new Blob([await load(name)], {type:"text/javascript"}));
   }
   const entry = await script("ort.webgpu.min.mjs");
   const ort = await import(entry);
   URL.revokeObjectURL(entry);
-  ort.env.wasm.numThreads = gpu ? 1 : threads();
+  ort.env.wasm.numThreads = threadCount;
   ort.env.wasm.wasmPaths = {mjs: await script("ort-wasm-simd-threaded.asyncify.mjs")};
   ort.env.wasm.wasmBinary = await load("ort-wasm-simd-threaded.asyncify.wasm");
   async function run(name, feeds, label) {
@@ -125,4 +131,4 @@ async function generate(prompt) {
   if (!values.every(Number.isFinite)) throw Error("GPU returned invalid pixels.");
   postMessage({pixels:new Uint8Array(pixels.buffer),width:512,height:512},[pixels.buffer]);
 }
-self.onmessage = ({data}) => generate(data.prompt).catch(e => postMessage({error:e.message}));
+self.onmessage = ({data}) => generate(data.prompt, data.cpuReleasedAt).catch(e => postMessage({error:e.message}));
