@@ -10,6 +10,7 @@ mod finish;
 mod history;
 mod paint;
 mod photo;
+mod render;
 mod selection;
 mod studio;
 mod tools;
@@ -107,7 +108,7 @@ struct Editor {
     crop: Option<[u32; 4]>,
     zoom: f32,
     pan: Vec2,
-    texture: Option<TextureHandle>,
+    texture: Option<render::Canvas>,
     checker: TextureHandle,
     fit: bool,
     inspector: bool,
@@ -630,25 +631,7 @@ impl Editor {
         let Some(texture) = &mut self.texture else {
             return;
         };
-        let size = self.doc.size();
-        if texture.size() != size.map(|v| v as usize) {
-            self.texture = None;
-            return;
-        }
-        let radius = self.size as i32 / 2 + 1;
-        let bounds = |i: usize| {
-            let limit = size[i] as i32;
-            let start = (from[i].min(to[i]) - radius).clamp(0, limit);
-            let end = (from[i].max(to[i]) + radius + 1).clamp(0, limit);
-            (start as u32, (end - start) as u32)
-        };
-        let (x, w) = bounds(0);
-        let (y, h) = bounds(1);
-        if w > 0 && h > 0 {
-            let pixels = self.doc.composite_region([x, y, w, h]);
-            let bitmap = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &pixels);
-            texture.set_partial([x as usize, y as usize], bitmap, SAMPLING)
-        }
+        texture.stroke(&self.doc, from, to, self.size);
     }
 
     fn canvas(&mut self, ui: &mut Ui) {
@@ -722,25 +705,6 @@ impl Editor {
         if !down || pan {
             self.last = None
         }
-        let tex = self.texture.get_or_insert_with(|| {
-            let composite = self
-                .effects
-                .preview(&self.doc, self.crop)
-                .unwrap_or_else(|| self.panel.composite(&self.doc, self.crop));
-            let max = ui.input(|i| i.max_texture_side as u32);
-            let reduced;
-            let pixels = if w.max(h) > max {
-                reduced = image::imageops::thumbnail(&composite, w.min(max), h.min(max));
-                &reduced
-            } else {
-                &composite
-            };
-            let bitmap = ColorImage::from_rgba_unmultiplied(
-                [pixels.width() as usize, pixels.height() as usize],
-                pixels,
-            );
-            ui.ctx().load_texture("canvas", bitmap, SAMPLING)
-        });
         let painter = ui.painter_at(area);
         painter.rect_filled(rect.expand(2.), 1., Color32::BLACK);
         painter.image(
@@ -749,12 +713,11 @@ impl Editor {
             Rect::from_min_size(Pos2::ZERO, rect.size() / 20.),
             Color32::WHITE,
         );
-        painter.image(
-            tex.id(),
-            rect,
-            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-            Color32::WHITE,
-        );
+        render::draw(ui, &mut self.texture, area, rect, &self.doc, || {
+            self.effects
+                .preview_doc(&self.doc, self.crop)
+                .or_else(|| self.panel.preview_doc(&self.doc, self.crop))
+        });
         if let Some([x, y, w, h]) = self.crop {
             let selection = Rect::from_min_size(
                 rect.min + vec2(x as f32, y as f32) * self.zoom,
