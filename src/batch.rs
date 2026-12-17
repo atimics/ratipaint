@@ -11,7 +11,7 @@ type Source = web_sys::File;
 #[cfg(not(target_arch = "wasm32"))]
 type Source = PathBuf;
 
-const PRESETS: [(&str, [u32; 2]); 6] = [
+pub(super) const PRESETS: [(&str, [u32; 2]); 6] = [
     ("Original", [0, 0]),
     ("Square", [1080, 1080]),
     ("Portrait", [1080, 1350]),

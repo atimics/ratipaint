@@ -105,7 +105,22 @@ fn bytes<const N: usize>(input: &mut impl Read) -> std::io::Result<[u8; N]> {
     Ok(buf)
 }
 
-fn read_project(mut input: impl Read, limit: u32) -> FileResult<Doc> {
+fn decode_layer(data: &[u8], w: u32, h: u32) -> FileResult<RgbaImage> {
+    if !data.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82") {
+        return Err("Incomplete layer".into());
+    }
+    let mut png = ImageReader::with_format(Cursor::new(data), ImageFormat::Png);
+    png.limits(limits(w, h));
+    let decoder = png.into_decoder()?;
+    if decoder.dimensions() != (w, h) || decoder.color_type() != image::ColorType::Rgba8 {
+        return Err("Invalid layer image".into());
+    }
+    let mut pixels = RgbaImage::new(w, h);
+    decoder.read_image(&mut pixels)?;
+    Ok(pixels)
+}
+
+fn read_project(mut input: impl BufRead, limit: u32) -> FileResult<Doc> {
     let has_modes = match &bytes(&mut input)? {
         MAGIC => false,
         BLENDS => true,
@@ -135,19 +150,18 @@ fn read_project(mut input: impl Read, limit: u32) -> FileResult<Doc> {
         if visible > 1 || len > 5 * w * h + 65536 {
             return Err("Invalid layer header".into());
         }
-        let mut data = Vec::new();
-        (&mut input).take(u64::from(len)).read_to_end(&mut data)?;
-        if data.len() != len as usize || !data.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82") {
-            return Err("Incomplete layer".into());
-        }
-        let mut png = ImageReader::with_format(Cursor::new(data), ImageFormat::Png);
-        png.limits(limits(w, h));
-        let decoder = png.into_decoder()?;
-        if decoder.dimensions() != (w, h) || decoder.color_type() != image::ColorType::Rgba8 {
-            return Err("Invalid layer image".into());
-        }
-        let mut pixels = RgbaImage::new(w, h);
-        decoder.read_image(&mut pixels)?;
+        let pixels = if let Some(data) = input.fill_buf()?.get(..len as usize) {
+            let pixels = decode_layer(data, w, h)?;
+            input.consume(len as usize);
+            pixels
+        } else {
+            let mut data = Vec::new();
+            (&mut input).take(u64::from(len)).read_to_end(&mut data)?;
+            if data.len() != len as usize {
+                return Err("Incomplete layer".into());
+            }
+            decode_layer(&data, w, h)?
+        };
         layers.push(Layer {
             blend,
             name: String::from_utf8(name)?,
@@ -220,7 +234,7 @@ fn write_png(
     let mut png = png::Encoder::new(out, w, h);
     png.set_color(png::ColorType::Rgba);
     png.set_depth(png::BitDepth::Eight);
-    png.set_compression(png::Compression::Fast);
+    png.set_deflate_compression(png::DeflateCompression::Level(1));
     let mut encoder = png.write_header()?;
     let mut stream = encoder.stream_writer_with_size(64 * 1024)?;
     if let Some(image) = pixels {

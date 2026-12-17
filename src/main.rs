@@ -99,6 +99,7 @@ struct Editor {
     path: Option<PathBuf>,
     pending: Option<Action>,
     dimensions: [u32; 2],
+    keep_ratio: bool,
     status: String,
     tool: Tool,
     color: [u8; 3],
@@ -126,6 +127,19 @@ struct Editor {
     movement: Option<[i32; 2]>,
 }
 
+fn proportional(size: [u32; 2], axis: usize, value: u32) -> [u32; 2] {
+    let scale = (value as f64 / size[axis] as f64).min(8192. / size[0].max(size[1]) as f64);
+    size.map(|n| ((n as f64 * scale).round() as u32).max(1))
+}
+
+#[test]
+fn keep_ratio_uses_the_original_dimensions() {
+    assert_eq!(proportional([1200, 840], 0, 600), [600, 420]);
+    assert_eq!(proportional([1200, 840], 1, 210), [300, 210]);
+    assert_eq!(proportional([4096, 1], 0, 1), [1, 1]);
+    assert_eq!(proportional([100, 300], 0, 8192), [2731, 8192]);
+}
+
 impl Editor {
     fn has_copy(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
@@ -137,7 +151,16 @@ impl Editor {
             self.web.has_copy()
         }
     }
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     fn new(ctx: &Context, path: Option<PathBuf>) -> Self {
+        let mut app = Self::with_document(ctx, Doc::new(1200, 900), None);
+        if let Some(p) = path {
+            app.open(p)
+        }
+        app
+    }
+
+    fn with_document(ctx: &Context, doc: Doc, path: Option<PathBuf>) -> Self {
         let mut style = Style {
             visuals: Visuals::dark(),
             ..Default::default()
@@ -172,16 +195,17 @@ impl Editor {
         style.visuals.interact_cursor = Some(CursorIcon::PointingHand);
         ctx.set_theme(Theme::Dark);
         ctx.set_style_of(Theme::Dark, style);
-        let mut app = Self {
-            doc: Doc::new(1200, 900),
+        Self {
+            dimensions: doc.size(),
+            doc,
             undo: vec![],
             redo: vec![],
             rev: 0,
             counter: 0,
             saved: 0,
-            path: None,
+            path,
             pending: None,
-            dimensions: [1200, 900],
+            keep_ratio: true,
             status: String::new(),
             tool: Brush,
             color: [29, 33, 44],
@@ -211,11 +235,7 @@ impl Editor {
             #[cfg(not(target_arch = "wasm32"))]
             clipboard: None,
             movement: None,
-        };
-        if let Some(p) = path {
-            app.open(p)
         }
-        app
     }
 
     fn reset(&mut self, doc: Doc, path: Option<PathBuf>) {
@@ -358,8 +378,39 @@ impl Editor {
         let mut valid = true;
         if matches!(action, Action::New | Action::Resize) {
             ui.label(label);
-            for v in &mut self.dimensions {
-                ui.add(DragValue::new(v).range(1..=8192).suffix(" px"));
+            let width = ui.ctx().screen_rect().width();
+            for (axis, name) in ["Width", "Height"].into_iter().enumerate() {
+                if axis == 1 {
+                    ui.label("×");
+                }
+                if ui
+                    .add(
+                        DragValue::new(&mut self.dimensions[axis])
+                            .range(1..=8192)
+                            .suffix(" px"),
+                    )
+                    .on_hover_text(name)
+                    .changed()
+                    && resize
+                    && self.keep_ratio
+                {
+                    self.dimensions = proportional(self.doc.size(), axis, self.dimensions[axis]);
+                }
+            }
+            if resize {
+                if ui.checkbox(&mut self.keep_ratio, "Keep ratio").changed() && self.keep_ratio {
+                    self.dimensions = proportional(self.doc.size(), 0, self.dimensions[0]);
+                }
+            } else if !dirty || width >= 1160. {
+                for &(name, size) in &batch::PRESETS[1..=4] {
+                    if ui
+                        .selectable_label(self.dimensions == size, name)
+                        .on_hover_text(format!("{} × {} px", size[0], size[1]))
+                        .clicked()
+                    {
+                        self.dimensions = size;
+                    }
+                }
             }
             valid = engine::fits(
                 self.dimensions[0],
@@ -367,7 +418,7 @@ impl Editor {
                 if resize { self.doc.layers.len() } else { 2 },
             );
             if !valid {
-                ui.label("Too large");
+                ui.colored_label(ACCENT, "Reduce the size");
             }
         }
         if dirty {
@@ -397,8 +448,10 @@ impl Editor {
                 ui.ctx().send_viewport_cmd(ViewportCommand::Close)
             }
             Action::Resize => {
-                self.edit(|d| d.resize(w, h));
-                self.zoom = 0.
+                if [w, h] != self.doc.size() {
+                    self.edit(|d| d.resize(w, h));
+                    self.zoom = 0.;
+                }
             }
         }
     }
