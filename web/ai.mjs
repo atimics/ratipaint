@@ -1,8 +1,10 @@
 import * as router from "./router.mjs";
+import { protect, clearRecovery } from "./recovery.mjs";
+export { stage, recoveryHeader, recoveryPart, recovered } from "./recovery.mjs";
 
 const cacheName = "ratipaint-models-v1";
 const state = { status:"", price:"", name:"", stored:"", ready:false };
-let cpuReleasedAt = 0;
+let cpuReleasedAt = 0, completed;
 let worker, job, output, catalog = [], available = [], index = 0, edit = false;
 
 export function info(key) {
@@ -35,6 +37,7 @@ async function select(delta) {
 
 function stopWorker() {
   worker?.terminate();
+  if (job !== completed) clearRecovery(job);
   if (job?.threadedGeneration) cpuReleasedAt = Date.now() + 2000;
   worker = job = null;
 }
@@ -76,6 +79,11 @@ export function command(action) {
 export function take() {
   const result = output;
   output = undefined;
+  if (completed) {
+    const snapshot = completed;
+    completed = undefined;
+    setTimeout(() => clearRecovery(snapshot), 0);
+  }
   return result;
 }
 
@@ -107,6 +115,10 @@ export async function run(task, width, height, rgba, prompt, model) {
       output = result.bytes;
       state.status = result.cost == null ? "Image received" : "Request cost $" + result.cost.toFixed(5);
     } else {
+      state.status = "Protecting project";
+      await protect(current);
+      if (current !== job) return;
+      state.status = "Preparing";
       const url = new URL(task === "generate" ? "./generate.mjs" : "./local.mjs", import.meta.url);
       worker = new Worker(url,{type:"module"});
       const pixels = await new Promise((resolve,reject) => {
@@ -122,6 +134,7 @@ export async function run(task, width, height, rgba, prompt, model) {
         worker.postMessage({task,width,height,pixels:rgba,prompt,cpuReleasedAt}, [rgba.buffer]);
       });
       if (current !== job) return;
+      completed = current;
       output = pixels;
       state.status = "Done";
     }
