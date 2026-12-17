@@ -7,7 +7,11 @@ use std::{
 
 const TILE: u32 = 32;
 const STEPS: usize = 80;
-const BUDGET: usize = 256 << 20;
+const BUDGET: usize = if cfg!(target_arch = "wasm32") {
+    64 << 20
+} else {
+    256 << 20
+};
 
 pub(super) struct Snapshot {
     revision: u64,
@@ -106,27 +110,56 @@ impl Snapshot {
     }
 }
 
-fn trim(first: &mut Vec<Snapshot>, second: &mut Vec<Snapshot>, mut remaining: usize) {
-    let mut seen = HashSet::new();
-    let keep = first
-        .iter()
-        .rev()
-        .chain(second.iter().rev())
-        .take(STEPS)
-        .take_while(|entry| {
-            let bytes = entry.bytes(&mut seen);
-            if bytes > remaining {
-                return false;
+fn trim(live: Option<&Doc>, first: &mut Vec<Snapshot>, second: &mut Vec<Snapshot>, budget: usize) {
+    let current = || {
+        live.into_iter()
+            .flat_map(|doc| &doc.layers)
+            .map(|layer| Arc::as_ptr(&layer.pixels))
+            .collect::<HashSet<_>>()
+    };
+    let mut seen = current();
+    let mut remaining = budget;
+    let mut steps = STEPS;
+    let mut prune = |stack: &mut Vec<Snapshot>, seen: &mut HashSet<_>| {
+        let mut keep = 0;
+        for entry in stack.iter().rev().take(steps) {
+            let bytes = entry.bytes(seen);
+            if bytes > remaining && steps != STEPS {
+                break;
             }
-            remaining -= bytes;
-            true
-        })
-        .count();
-    first.drain(..first.len().saturating_sub(keep));
-    second.drain(..second.len().saturating_sub(keep - first.len()));
+            remaining = remaining.saturating_sub(bytes);
+            steps -= 1;
+            keep += 1;
+        }
+        stack.drain(..stack.len() - keep);
+    };
+    let before = first.len();
+    prune(first, &mut seen);
+    if !second.is_empty() && before != first.len() {
+        // The rejected snapshot may have inserted pixels shared by the other stack.
+        seen = current();
+        for entry in first.iter() {
+            entry.bytes(&mut seen);
+        }
+    }
+    prune(second, &mut seen);
 }
 
 impl Editor {
+    pub(super) fn trim_history(&mut self) {
+        trim(
+            cfg!(target_arch = "wasm32").then_some(&self.doc),
+            &mut self.undo,
+            &mut self.redo,
+            BUDGET,
+        );
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(super) fn trim_for_inference(&mut self) {
+        trim(Some(&self.doc), &mut self.undo, &mut self.redo, 16 << 20);
+    }
+
     fn record(&mut self, change: Change) {
         self.invalidate();
         self.status.clear();
@@ -137,7 +170,7 @@ impl Editor {
         self.counter += 1;
         self.rev = self.counter;
         self.redo.clear();
-        trim(&mut self.undo, &mut self.redo, BUDGET);
+        self.trim_history();
     }
 
     pub(super) fn checkpoint(&mut self) {
@@ -153,15 +186,15 @@ impl Editor {
         }));
     }
 
-    pub(super) fn capture_stroke(&mut self, from: [i32; 2], to: [i32; 2]) {
-        if let Some(Snapshot {
+    pub(super) fn capture_stroke(&mut self, from: [i32; 2], to: [i32; 2]) -> bool {
+        let Some(Snapshot {
             change: Change::Stroke(stroke),
             ..
         }) = self.undo.last_mut()
-            && stroke.capture(&self.doc.layers[stroke.layer].pixels, from, to, self.size)
-        {
-            trim(&mut self.undo, &mut self.redo, BUDGET);
-        }
+        else {
+            return false;
+        };
+        stroke.capture(&self.doc.layers[stroke.layer].pixels, from, to, self.size)
     }
 
     pub(super) fn history(&mut self, back: bool) {
@@ -184,7 +217,12 @@ impl Editor {
         }
         std::mem::swap(&mut self.rev, &mut entry.revision);
         to.push(entry);
-        trim(to, from, BUDGET);
+        trim(
+            cfg!(target_arch = "wasm32").then_some(&self.doc),
+            to,
+            from,
+            BUDGET,
+        );
         self.status.clear();
         self.invalidate();
     }
@@ -290,12 +328,87 @@ mod tests {
         let tile_bytes = (TILE * TILE * 4) as usize;
         let mut seen = HashSet::new();
         assert_eq!(app.undo.last().unwrap().bytes(&mut seen), tile_bytes);
-        trim(&mut app.undo, &mut app.redo, tile_bytes * 43);
+        trim(None, &mut app.undo, &mut app.redo, tile_bytes * 43);
         assert_eq!((app.undo.len(), app.redo.len()), (40, 3));
         app.history(false);
         assert_eq!(app.doc.layers[1].pixels[(15, 15)][0], 50);
         app.history(true);
         assert_eq!(app.doc.layers[1].pixels[(15, 15)][0], 49);
+    }
+
+    #[test]
+    fn inference_keeps_shared_layers_and_releases_old_edits() {
+        let mut app = editor(1024, 1024);
+        let oldest = Arc::downgrade(&app.doc.layers[1].pixels);
+        for i in 1..=8 {
+            app.edit(|d| Arc::make_mut(&mut d.layers[1].pixels)[(0, 0)][0] = i);
+        }
+        for _ in 0..5 {
+            app.edit(Doc::duplicate);
+        }
+        app.saved = app.rev;
+        app.trim_for_inference();
+        assert!(oldest.upgrade().is_none());
+        assert_eq!(app.undo.len(), 9);
+        assert_eq!(app.rev, app.saved);
+        for _ in 0..9 {
+            app.history(true);
+        }
+        assert_eq!(app.doc.layers.len(), 2);
+        assert_eq!(app.doc.layers[1].pixels[(0, 0)][0], 4);
+        for _ in 0..9 {
+            app.history(false);
+        }
+        assert_eq!(app.doc.layers.len(), 7);
+        assert_eq!(app.rev, app.saved);
+    }
+
+    #[test]
+    fn cancel_after_inference_trim_keeps_last_oversized_edit() {
+        let mut app = editor(2049, 2048);
+        app.edit(|d| Arc::make_mut(&mut d.layers[1].pixels)[(0, 0)][0] = 123);
+        let edited = app.rev;
+        app.trim_for_inference();
+        assert_eq!(app.rev, edited);
+        assert_eq!(app.doc.layers[1].pixels[(0, 0)][0], 123);
+        app.history(true);
+        assert_eq!(app.rev, app.saved);
+        assert_eq!(app.doc.layers[1].pixels[(0, 0)][0], 0);
+        app.history(false);
+        assert_eq!(app.rev, edited);
+        assert_eq!(app.doc.layers[1].pixels[(0, 0)][0], 123);
+    }
+
+    #[test]
+    fn preserve_last_undo_and_independent_redo_chain() {
+        let mut app = editor(64, 64);
+        app.edit(Doc::invert);
+        app.edit(Doc::invert);
+        app.edit(|d| d.layers[1].opacity = 88);
+        app.history(true);
+        let expected = app.doc.layers[1].pixels.clone();
+        trim(Some(&app.doc), &mut app.undo, &mut app.redo, 1);
+        assert_eq!((app.undo.len(), app.redo.len()), (1, 1));
+        app.history(false);
+        assert_eq!(app.doc.layers[1].opacity, 88);
+        app.history(true);
+        app.history(true);
+        assert_ne!(app.doc.layers[1].pixels, expected);
+        app.history(false);
+        assert_eq!(app.doc.layers[1].pixels, expected);
+    }
+
+    #[test]
+    fn rejected_snapshot_cannot_hide_charges_for_redo() {
+        let mut app = editor(64, 64);
+        app.edit(Doc::invert);
+        app.edit(|d| d.layers[1].opacity = 111);
+        app.edit(Doc::invert);
+        app.history(true);
+        let shared = app.undo.first().unwrap().document().unwrap().clone();
+        app.redo.last_mut().unwrap().change = Change::Document(shared);
+        trim(Some(&app.doc), &mut app.undo, &mut app.redo, 1);
+        assert_eq!((app.undo.len(), app.redo.len()), (1, 0));
     }
 
     #[test]

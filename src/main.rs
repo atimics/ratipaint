@@ -263,6 +263,8 @@ impl Editor {
     fn edit(&mut self, f: impl FnOnce(&mut Doc)) {
         self.checkpoint();
         f(&mut self.doc);
+        #[cfg(target_arch = "wasm32")]
+        self.trim_history();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -661,9 +663,12 @@ impl Editor {
                 }
                 if self.last != Some(at) {
                     let from = self.last.unwrap_or(at);
-                    self.capture_stroke(from, at);
+                    let captured = self.capture_stroke(from, at);
                     self.doc
                         .stroke(from, at, self.size, color, self.tool == Eraser);
+                    if captured {
+                        self.trim_history();
+                    }
                     self.refresh_stroke(from, at);
                     self.last = Some(at);
                 }
