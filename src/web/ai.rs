@@ -101,6 +101,10 @@ fn prompt(ui: &mut Ui, text: &mut String) {
 
 impl Editor {
     fn start_ai(&mut self, task: &'static str) {
+        let local = matches!(task, "cutout" | "heal" | "upscale" | "generate");
+        if local {
+            self.trim_for_inference();
+        }
         let ai = &mut self.web.ai;
         let src = &self.doc.layers[self.doc.active].pixels;
         let [w, h] = self.doc.size();
@@ -152,6 +156,14 @@ impl Editor {
             "cloud" => &ai.cloud_prompt,
             _ => "",
         };
+        if local {
+            recovery::prepare(
+                &self.doc,
+                self.path.as_deref(),
+                self.rev != self.saved,
+                self.web.initial,
+            );
+        }
         run(task, cols, rows, pixels, text, &info("model"));
         self.web.ctx.request_repaint();
     }

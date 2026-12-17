@@ -10,7 +10,7 @@ export default {
     const { host, pathname, protocol, search } = new URL(url);
     const asset = pathname.replace(/^\/[a-f0-9]{16}(?=\/)/, "");
     const versioned = asset !== pathname;
-    const module = /^\/(ai|cache|generate|local|router|recovery)\.mjs$/.test(asset);
+    const module = /^\/(ai|cache|generate|local|router|recovery|stages)\.mjs$/.test(asset);
     const type = versioned && module ? assets.get("/ratipaint.js")
       : versioned && !asset.startsWith("/ratipaint") ? undefined : assets.get(asset);
     if (host !== "paint.rati.chat" || !type) return new Response(null, { status: 404 });

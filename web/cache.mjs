@@ -1,5 +1,10 @@
 export function threads() {
-  if (!globalThis.crossOriginIsolated || typeof SharedArrayBuffer === "undefined" || typeof Worker === "undefined") return 1;
+  if (
+    !globalThis.crossOriginIsolated ||
+    typeof SharedArrayBuffer === "undefined" ||
+    typeof Worker === "undefined"
+  )
+    return 1;
   const cores = navigator.hardwareConcurrency || 2;
   return Math.max(1, Math.min(4, Math.floor(cores / 2)));
 }
@@ -74,12 +79,12 @@ export async function asset(key, url, sha256, size, downloading) {
       let complete = true;
       for (let i = 0; i < size; i += partSize) {
         const part = i === 0 ? cached : await cache.match(path + "/" + i);
-        if (!await read(part, bytes.subarray(i, i + partSize))) {
+        if (!(await read(part, bytes.subarray(i, i + partSize)))) {
           complete = false;
           break;
         }
       }
-      const valid = complete && await verified(bytes, sha256);
+      const valid = complete && (await verified(bytes, sha256));
       if (valid) return valid;
       await cache.delete(path);
     }
@@ -89,7 +94,7 @@ export async function asset(key, url, sha256, size, downloading) {
   downloading?.();
   const response = await download(url);
   const bytes = new Uint8Array(size);
-  if (!await read(response, bytes) || !await verified(bytes, sha256))
+  if (!(await read(response, bytes)) || !(await verified(bytes, sha256)))
     throw new Error("Model file failed verification. Check your connection and retry.");
   if (cache) {
     try {
@@ -103,9 +108,27 @@ export async function asset(key, url, sha256, size, downloading) {
   return bytes;
 }
 
+async function weightStore() {
+  const db = await new Promise((resolve, reject) => {
+    const req = indexedDB.open("ratipaint-weights-v1", 1);
+    req.onupgradeneeded = () => req.result.createObjectStore("weights");
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  db.onversionchange = () => db.close();
+  return (key, bytes) =>
+    new Promise((resolve, reject) => {
+      const tx = db.transaction("weights", bytes ? "readwrite" : "readonly");
+      const store = tx.objectStore("weights");
+      const req = bytes ? store.put(bytes, key) : store.get(key);
+      tx.oncomplete = () => resolve(req.result);
+      tx.onabort = () => reject(tx.error);
+    });
+}
+
 export async function pagedAsset(key, url, hash, size, downloading) {
   const path = "/__ratipaint_ai/" + key;
-  const page = index => path + "/page-" + index;
+  const page = (index) => path + "/page-" + index;
   const marker = "application/x-ratipaint-blocks";
   if (!hash.startsWith("blocks:")) throw Error("Missing block verification data.");
   const digests = new Uint8Array(Math.ceil(size / block) * 32);
@@ -118,13 +141,14 @@ export async function pagedAsset(key, url, hash, size, downloading) {
     throw Error("Allow website storage to load this model in smaller parts.");
   }
 
+  const db = globalThis.indexedDB && (await weightStore());
   async function store(response, start, end) {
     const data = new Uint8Array(block);
     let offset = start;
     for await (const chunk of chunks(response)) {
       if (chunk.length > end - offset) throw invalid();
-      for (let i = 0; i < chunk.length;) {
-        const n = Math.min(block - offset % block, chunk.length - i);
+      for (let i = 0; i < chunk.length; ) {
+        const n = Math.min(block - (offset % block), chunk.length - i);
         data.set(chunk.subarray(i, i + n), offset % block);
         i += n;
         offset += n;
@@ -132,7 +156,8 @@ export async function pagedAsset(key, url, hash, size, downloading) {
           const index = Math.floor((offset - 1) / block);
           const part = data.subarray(0, offset % block || block);
           digests.set(new Uint8Array(await crypto.subtle.digest("SHA-256", part)), index * 32);
-          await cache.put(page(index), new Response(part));
+          if (db) await db(page(index), part);
+          else await cache.put(page(index), new Response(part));
         }
       }
     }
@@ -140,8 +165,10 @@ export async function pagedAsset(key, url, hash, size, downloading) {
   }
 
   const cached = await cache.match(path);
-  const indexed = cached?.headers.get("Content-Type") === marker;
-  if (!indexed || !await read(cached, digests) || !await valid()) {
+  const index = db && (await db(path));
+  const indexed = index ? true : cached?.headers.get("Content-Type") === marker;
+  if (index?.length === digests.length) digests.set(index);
+  if (!indexed || (!db && !(await read(cached, digests))) || !(await valid())) {
     let migrated = false;
     if (cached && !indexed) {
       try {
@@ -149,7 +176,7 @@ export async function pagedAsset(key, url, hash, size, downloading) {
           const part = i ? await cache.match(path + "/" + i) : cached;
           await store(part, i, Math.min(size, i + partSize));
         }
-        migrated = !!await valid();
+        migrated = !!(await valid());
       } catch (e) {
         if (e.name === "QuotaExceededError") throw e;
       }
@@ -157,8 +184,9 @@ export async function pagedAsset(key, url, hash, size, downloading) {
     if (!migrated) {
       downloading?.();
       await store(await download(url), 0, size);
-      if (!await valid()) throw invalid();
+      if (!(await valid())) throw invalid();
     }
+    if (db) await db(path, digests);
     await cache.put(path, new Response(digests, { headers: { "Content-Type": marker } }));
     if (cached && !indexed)
       for (let i = partSize; i < size; i += partSize) await cache.delete(path + "/" + i);
@@ -167,26 +195,33 @@ export async function pagedAsset(key, url, hash, size, downloading) {
   return async (ranges, dest) => {
     const pages = new Map();
     for (const { offset, length, start } of ranges) {
-      if (![offset, length, start].every(v => Number.isSafeInteger(v) && v >= 0) ||
-          offset + length > size || start + length > dest.length) throw Error("Invalid weight range.");
-      for (let pos = offset; pos < offset + length;) {
+      if (
+        ![offset, length, start].every((v) => Number.isSafeInteger(v) && v >= 0) ||
+        offset + length > size ||
+        start + length > dest.length
+      )
+        throw Error("Invalid weight range.");
+      for (let pos = offset; pos < offset + length; ) {
         const index = Math.floor(pos / block);
-        const n = Math.min(block - pos % block, offset + length - pos);
+        const n = Math.min(block - (pos % block), offset + length - pos);
         if (!pages.has(index)) pages.set(index, []);
         pages.get(index).push([pos % block, n, start + pos - offset]);
         pos += n;
       }
     }
-    const data = new Uint8Array(block);
+    const data = db ? null : new Uint8Array(block);
     for (const [index, copies] of pages) {
-      const part = data.subarray(0, Math.min(block, size - index * block));
-      const ok = await read(await cache.match(page(index)), part);
+      const n = Math.min(block, size - index * block);
+      const part = db ? await db(page(index)) : data.subarray(0, n);
+      const ok = db ? part?.length === n : await read(await cache.match(page(index)), part);
       const digest = ok && new Uint8Array(await crypto.subtle.digest("SHA-256", part));
       if (!ok || digest.some((b, i) => b !== digests[index * 32 + i])) {
         await cache.delete(path);
+        if (db) await db(path, new Uint8Array());
         throw invalid();
       }
       for (const [pos, n, start] of copies) dest.set(part.subarray(pos, pos + n), start);
+      if (db) part.buffer.transfer?.(0);
     }
   };
 }

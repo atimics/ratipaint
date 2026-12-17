@@ -67,7 +67,12 @@ export function command(action) {
     case "storage": storage(); break;
     case "clear":
       if (job) return;
-      caches.delete(cacheName).then(() => {
+      const cleared = new Promise((resolve,reject) => {
+        const req = indexedDB.deleteDatabase("ratipaint-weights-v1");
+        req.onsuccess = resolve;
+        req.onerror = req.onblocked = reject;
+      });
+      Promise.all([cleared, caches.delete(cacheName)]).then(() => {
         state.stored = "";
         state.status = "Model cache cleared";
       }).catch(() => { state.status = "Could not clear model cache"; });
