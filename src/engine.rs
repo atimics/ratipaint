@@ -138,31 +138,54 @@ fn flatten(layers: &[Layer], [x, y, w, h]: [u32; 4]) -> RgbaImage {
     if w == 0 || h == 0 {
         return RgbaImage::new(0, 0);
     }
-    let mut shown = layers
+    let mut bytes = Vec::with_capacity((w * h * 4) as usize);
+    composite_rows(layers, [x, y, w, h], |row| {
+        bytes.extend_from_slice(row.as_flattened())
+    });
+    RgbaImage::from_raw(w, h, bytes).unwrap()
+}
+
+pub(crate) fn composite_rows(
+    layers: &[Layer],
+    [x, y, w, h]: [u32; 4],
+    mut emit: impl FnMut(&[[u8; 4]]),
+) {
+    let width = layers[0].pixels.width();
+    let shown: Vec<_> = layers
         .iter()
         .filter(|l| l.visible && l.opacity > 0)
-        .peekable();
-    let mut image = if shown.peek().is_some_and(|l| l.opacity == 255) {
-        let base = &*shown.next().unwrap().pixels;
-        if (width, height) == (w, h) {
-            base.clone()
+        .collect();
+    let mut scratch = vec![[0u8; 4]; w as usize];
+    for line in y..y + h {
+        let start = ((line * width + x) * 4) as usize;
+        let end = start + w as usize * 4;
+        let mut remaining = &shown[..];
+        if let Some((base, rest)) = shown.split_first()
+            && base.opacity == 255
+        {
+            let row = base.pixels.as_raw()[start..end].as_chunks::<4>().0;
+            if rest.is_empty() {
+                emit(row);
+                continue;
+            }
+            scratch.copy_from_slice(row);
+            remaining = rest;
         } else {
-            imageops::crop_imm(base, x, y, w, h).to_image()
+            scratch.fill([0; 4]);
         }
-    } else {
-        RgbaImage::new(w, h)
-    };
-    for layer in shown {
-        let opacity = u32::from(layer.opacity);
-        for (row, line) in image.rows_mut().zip(y..y + h) {
-            let start = ((line * width + x) * 4) as usize;
-            let bytes = &layer.pixels.as_raw()[start..start + w as usize * 4];
-            for (dst, src) in row.zip(bytes.as_chunks::<4>().0) {
-                layer.blend.composite(dst, *src, opacity);
+        for layer in remaining {
+            let opacity = u32::from(layer.opacity);
+            let row = layer.pixels.as_raw()[start..end].as_chunks::<4>().0;
+            for (dst, src) in scratch.iter_mut().zip(row) {
+                if src[3] != 0 {
+                    let mut pixel = Rgba(*dst);
+                    layer.blend.composite(&mut pixel, *src, opacity);
+                    *dst = pixel.0;
+                }
             }
         }
+        emit(&scratch);
     }
-    image
 }
 
 impl Doc {

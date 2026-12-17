@@ -106,7 +106,7 @@ impl Editor {
             self.checkpoint();
             self.last = Some([x, y]);
         }
-        let Some((original, _)) = self.undo.last() else {
+        let Some(original) = self.undo.last().and_then(Snapshot::document) else {
             return;
         };
         self.doc
@@ -162,7 +162,7 @@ impl Editor {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned();
-                self.place(doc.composite(), name)
+                self.place(doc.into_pixels(), name)
             }
             Err(e) => self.status = e,
         }

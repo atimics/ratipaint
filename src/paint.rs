@@ -7,6 +7,9 @@ type Thumb = (Weak<image::RgbaImage>, TextureHandle);
 #[derive(Default)]
 pub(super) struct Paint {
     hue: f32,
+    hex: String,
+    previous: Option<[u8; 3]>,
+    recent: Vec<[u8; 3]>,
     thumbs: Vec<Thumb>,
     choosing: bool,
     rename: Option<Rename>,
@@ -29,6 +32,45 @@ fn tint([r, g, b]: [u8; 3]) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+fn parse_hex(input: &str) -> Option<[u8; 3]> {
+    let input = input.trim();
+    let hex = input.strip_prefix('#').unwrap_or(input);
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let n = u32::from_str_radix(hex, 16).ok()?;
+    match hex.len() {
+        3 => Some([n >> 8, n >> 4, n].map(|v| (v & 15) as u8 * 17)),
+        6 => Some([n >> 16, n >> 8, n].map(|v| v as u8)),
+        _ => None,
+    }
+}
+
+fn hex_label([r, g, b]: [u8; 3]) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+fn percent_label(value: u8) -> String {
+    if value == 1 {
+        "<1%".into()
+    } else {
+        format!("{}%", (u16::from(value) * 100 + 127) / 255)
+    }
+}
+
+pub(super) fn opacity(value: &mut u8, min: u8) -> Slider<'_> {
+    Slider::new(value, min..=255)
+        .custom_formatter(|v, _| percent_label(v as u8))
+        .custom_parser(|s| {
+            let text = s.trim().trim_end_matches('%').trim();
+            if text == "<1" {
+                return Some(1.);
+            }
+            let percent = text.parse::<f64>().ok()?;
+            percent.is_finite().then_some(percent * 255. / 100.)
+        })
+}
+
 fn field(ui: &mut Ui, rect: Rect, n: u32, m: u32, color: impl Fn(f32, f32) -> Color32) {
     let mut mesh = Mesh::default();
     for j in 0..=m {
@@ -46,23 +88,74 @@ fn field(ui: &mut Ui, rect: Rect, n: u32, m: u32, color: impl Fn(f32, f32) -> Co
 }
 
 impl Paint {
+    fn color_entry(&mut self, ui: &mut Ui, color: &mut [u8; 3]) {
+        ui.strong("Color");
+        for &rgb in &self.recent {
+            let (rect, response) = ui.allocate_exact_size(Vec2::splat(20.), Sense::click());
+            ui.painter().circle_filled(rect.center(), 9., tint(rgb));
+            ui.painter().circle_stroke(
+                rect.center(),
+                9.,
+                (1., if response.hovered() { TEXT } else { MUTED }),
+            );
+            if response
+                .on_hover_text(format!("Recent  ·  {}", hex_label(rgb)))
+                .clicked()
+            {
+                *color = rgb;
+            }
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let id = ui.id().with("hex");
+            if !ui.memory(|m| m.had_focus_last_frame(id)) {
+                self.hex = hex_label(*color);
+            }
+            let mut edit = TextEdit::singleline(&mut self.hex)
+                .id(id)
+                .font(TextStyle::Monospace)
+                .desired_width(65.)
+                .char_limit(16)
+                .show(ui);
+            if edit.response.gained_focus() {
+                edit.state
+                    .cursor
+                    .set_char_range(Some(text::CCursorRange::two(
+                        text::CCursor::new(0),
+                        text::CCursor::new(self.hex.chars().count()),
+                    )));
+                edit.state.store(ui.ctx(), id);
+            }
+            let parsed = parse_hex(&self.hex);
+            if edit.response.lost_focus()
+                && !ui.input(|i| i.key_pressed(Key::Escape))
+                && let Some(rgb) = parsed
+            {
+                *color = rgb;
+            }
+            let invalid = parsed.is_none();
+            if invalid {
+                ui.painter().rect_stroke(
+                    edit.response.rect,
+                    4.,
+                    (1., ui.visuals().error_fg_color),
+                    StrokeKind::Inside,
+                );
+            }
+            edit.response.on_hover_text("Hex color  ·  #RGB or #RRGGBB");
+            let (rect, _) = ui.allocate_exact_size(vec2(30., 20.), Sense::hover());
+            ui.painter()
+                .rect_filled(rect, 4., tint(parsed.unwrap_or(*color)));
+            ui.painter()
+                .rect_stroke(rect, 4., (1., MUTED), StrokeKind::Inside);
+        });
+    }
+
     fn picker(&mut self, ui: &mut Ui, color: &mut [u8; 3], height: f32) {
-        let [r, g, b] = *color;
+        ui.horizontal(|ui| self.color_entry(ui, color));
         let mut hsv = Hsva::from_rgb(color.map(|x| x as f32 / 255.));
         if hsv.s > 0. && hsv.v > 0. {
             self.hue = hsv.h
         }
-        ui.horizontal(|ui| {
-            ui.strong("Color");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.monospace(format!("#{r:02X}{g:02X}{b:02X}"));
-                let (rect, _) = ui.allocate_exact_size(vec2(34., 18.), Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, 4., Color32::from_rgb(r, g, b));
-                ui.painter()
-                    .rect_stroke(rect, 4., (1., LINE), StrokeKind::Outside);
-            });
-        });
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         let sv = Rect::from_min_max(rect.min, rect.max - vec2(25., 0.));
         let hue = Rect::from_min_max(rect.right_top() - vec2(16., 0.), rect.max);
@@ -119,10 +212,19 @@ impl Paint {
         });
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 12.) / 3.;
-            for (label, v) in ["R ", "G ", "B "].into_iter().zip(color) {
+            for (label, v) in ["R ", "G ", "B "].into_iter().zip(color.iter_mut()) {
                 ui.add_sized([width, 24.], DragValue::new(v).prefix(label).range(0..=255));
             }
         });
+        if !ui.input(|i| i.pointer.any_down())
+            && !ui.ctx().wants_keyboard_input()
+            && let Some(previous) = self.previous.replace(*color)
+            && previous != *color
+        {
+            self.recent.retain(|rgb| *rgb != previous && *rgb != *color);
+            self.recent.insert(0, previous);
+            self.recent.truncate(3);
+        }
     }
     fn thumb(&mut self, ui: &Ui, img: &Arc<image::RgbaImage>) -> TextureId {
         self.thumbs.retain(|(w, _)| w.strong_count() > 0);
@@ -139,7 +241,7 @@ impl Paint {
                 let b = (y as f32 - 23.5) * scale + h as f32 / 2.;
                 if a >= 0. && b >= 0. && a < w as f32 && b < h as f32 {
                     let pixel = img[(a as u32, b as u32)].0;
-                    let gray = if (x / 6 + y / 6) % 2 == 0 { 84 } else { 65 };
+                    let gray = if (x / 6 + y / 6) % 2 == 0 { 146 } else { 120 };
                     let blend = |v: u8| {
                         ((v as u32 * pixel[3] as u32 + gray * (255 - pixel[3] as u32)) / 255) as u8
                     };
@@ -286,21 +388,21 @@ impl Editor {
         let i = self.doc.active;
         let n = self.doc.layers.len();
         ui.horizontal(|ui| self.blend_row(ui));
-        let mut opacity = self.doc.layers[i].opacity;
-        ui.spacing_mut().slider_width = ui.available_width() - 106.;
-        let slider = ui.add(Slider::new(&mut opacity, 0..=255).text("Opacity"));
+        let mut alpha = self.doc.layers[i].opacity;
+        ui.spacing_mut().slider_width = ui.available_width() - 116.;
+        let slider = ui.add(opacity(&mut alpha, 0).text("Opacity"));
         if slider.changed() {
-            if !slider.dragged()
-                || slider.drag_started()
+            if slider.drag_started()
+                || slider.gained_focus()
                 || !ui.data(|d| d.get_temp(slider.id).unwrap_or(false))
             {
                 self.checkpoint();
                 ui.data_mut(|d| d.insert_temp(slider.id, true));
             }
-            self.doc.layers[i].opacity = opacity;
+            self.doc.layers[i].opacity = alpha;
             self.texture = None;
         }
-        if !slider.dragged() {
+        if !slider.dragged() && !slider.has_focus() {
             ui.data_mut(|d| d.remove::<bool>(slider.id));
         }
         ui.horizontal(|ui| {
@@ -394,6 +496,8 @@ impl Editor {
                 Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
                 Color32::WHITE,
             );
+            ui.painter()
+                .rect_stroke(thumb, 1., (1., LINE), StrokeKind::Outside);
             let text = body.shrink2(vec2(48., 0.));
             let title = ui.painter().layout(
                 l.name.clone(),
@@ -409,7 +513,7 @@ impl Editor {
             ui.painter().text(
                 body.right_center() - vec2(7., 0.),
                 Align2::RIGHT_CENTER,
-                format!("{:.0}%", l.opacity as f32 / 2.55),
+                percent_label(l.opacity),
                 FontId::monospace(11.),
                 ink,
             );
@@ -478,4 +582,13 @@ fn blend_and_rename_undo_separately() {
     assert_eq!(editor.doc.layers[1].blend, Blend::Normal);
     editor.history(false);
     assert_eq!(editor.doc.layers[1].blend, Blend::SoftLight);
+}
+
+#[test]
+fn hex_accepts_web_colors_and_rejects_broken_input() {
+    assert_eq!(parse_hex("#9Af"), Some([153, 170, 255]));
+    assert_eq!(parse_hex(" 00B2cE "), Some([0, 178, 206]));
+    for bad in ["", "##AAA", "#fe0f", "+abcdE", "é0000", "#00zx12"] {
+        assert_eq!(parse_hex(bad), None);
+    }
 }

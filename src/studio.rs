@@ -1,5 +1,5 @@
 use super::*;
-use image::{RgbaImage, imageops};
+use image::imageops;
 
 #[derive(Default, PartialEq, Clone, Copy)]
 pub(super) enum Tab {
@@ -72,14 +72,19 @@ impl Inspector {
         self.last_look = None;
     }
 
-    pub(super) fn composite(&self, doc: &Doc, rect: Option<[u32; 4]>) -> RgbaImage {
-        if self.preview {
+    pub(crate) fn preview_doc(&self, doc: &Doc, rect: Option<[u32; 4]>) -> Option<Doc> {
+        self.preview.then(|| {
             let mut next = doc.clone();
             selected(&mut next, rect, |d| tune(d, self.tone));
-            next.composite()
-        } else {
-            doc.composite()
-        }
+            next
+        })
+    }
+    #[cfg(test)]
+    fn composite(&self, doc: &Doc, rect: Option<[u32; 4]>) -> image::RgbaImage {
+        self.preview_doc(doc, rect)
+            .as_ref()
+            .unwrap_or(doc)
+            .composite()
     }
 }
 

@@ -23,24 +23,18 @@ pub async fn start() -> Result<(), JsValue> {
         webgl_context_option: eframe::WebGlContextOption::WebGl2,
         ..Default::default()
     };
-    let example = if web_sys::window().unwrap().location().search()? == "?example=afterglow" {
+    let (doc, path) = if web_sys::window().unwrap().location().search()? == "?example=afterglow" {
         let path = PathBuf::from("Afterglow.rpaint");
         let doc = files::decode(&path, include_bytes!("../web/Afterglow.rpaint"))?;
-        Some((path, doc))
+        (doc, Some(path))
     } else {
-        None
+        (Doc::new(1200, 900), None)
     };
     eframe::WebRunner::new()
         .start(
             canvas,
             options,
-            Box::new(move |cc| {
-                let mut app = Editor::new(&cc.egui_ctx, None);
-                if let Some((path, doc)) = example {
-                    app.reset(doc, Some(path));
-                }
-                Ok(Box::new(app))
-            }),
+            Box::new(move |cc| Ok(Box::new(Editor::with_document(&cc.egui_ctx, doc, path)))),
         )
         .await
 }
@@ -220,7 +214,7 @@ impl Editor {
     fn receive(&mut self, name: PathBuf, bytes: &[u8], place: bool) {
         match files::decode(&name, bytes) {
             Ok(doc) if place => self.place(
-                doc.composite(),
+                doc.into_pixels(),
                 name.file_stem()
                     .unwrap_or_default()
                     .to_string_lossy()

@@ -242,11 +242,15 @@ impl Effects {
         Some(next)
     }
 
-    pub(crate) fn preview(&self, doc: &Doc, rect: Option<[u32; 4]>) -> Option<RgbaImage> {
+    pub(crate) fn preview_doc(&self, doc: &Doc, rect: Option<[u32; 4]>) -> Option<Doc> {
         if !self.holding {
             return None;
         }
-        self.render(doc, rect).map(|d| d.composite())
+        self.render(doc, rect)
+    }
+    #[cfg(test)]
+    fn preview(&self, doc: &Doc, rect: Option<[u32; 4]>) -> Option<RgbaImage> {
+        self.preview_doc(doc, rect).map(|d| d.composite())
     }
 
     fn add_controls(&mut self, ui: &mut Ui) {

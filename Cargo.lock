@@ -2285,6 +2285,7 @@ dependencies = [
  "epaint_default_fonts",
  "image",
  "js-sys",
+ "png",
  "rfd",
  "wasm-bindgen",
  "wasm-bindgen-futures",

@@ -1,11 +1,12 @@
 use crate::engine::{Blend, Doc, Layer, fits};
 use image::{
-    DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage,
-    codecs::jpeg::JpegEncoder,
+    DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Limits, RgbaImage,
+    codecs::{jpeg::JpegEncoder, webp::WebPEncoder},
 };
 use std::{
     io::{BufRead, Cursor, Read, Seek, SeekFrom, Write},
     path::Path,
+    sync::Arc,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -104,7 +105,22 @@ fn bytes<const N: usize>(input: &mut impl Read) -> std::io::Result<[u8; N]> {
     Ok(buf)
 }
 
-fn read_project(mut input: impl Read, limit: u32) -> FileResult<Doc> {
+fn decode_layer(data: &[u8], w: u32, h: u32) -> FileResult<RgbaImage> {
+    if !data.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82") {
+        return Err("Incomplete layer".into());
+    }
+    let mut png = ImageReader::with_format(Cursor::new(data), ImageFormat::Png);
+    png.limits(limits(w, h));
+    let decoder = png.into_decoder()?;
+    if decoder.dimensions() != (w, h) || decoder.color_type() != image::ColorType::Rgba8 {
+        return Err("Invalid layer image".into());
+    }
+    let mut pixels = RgbaImage::new(w, h);
+    decoder.read_image(&mut pixels)?;
+    Ok(pixels)
+}
+
+fn read_project(mut input: impl BufRead, limit: u32) -> FileResult<Doc> {
     let has_modes = match &bytes(&mut input)? {
         MAGIC => false,
         BLENDS => true,
@@ -134,19 +150,18 @@ fn read_project(mut input: impl Read, limit: u32) -> FileResult<Doc> {
         if visible > 1 || len > 5 * w * h + 65536 {
             return Err("Invalid layer header".into());
         }
-        let mut data = Vec::new();
-        (&mut input).take(u64::from(len)).read_to_end(&mut data)?;
-        if data.len() != len as usize || !data.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82") {
-            return Err("Incomplete layer".into());
-        }
-        let mut png = ImageReader::with_format(Cursor::new(data), ImageFormat::Png);
-        png.limits(limits(w, h));
-        let decoder = png.into_decoder()?;
-        if decoder.dimensions() != (w, h) || decoder.color_type() != image::ColorType::Rgba8 {
-            return Err("Invalid layer image".into());
-        }
-        let mut pixels = RgbaImage::new(w, h);
-        decoder.read_image(&mut pixels)?;
+        let pixels = if let Some(data) = input.fill_buf()?.get(..len as usize) {
+            let pixels = decode_layer(data, w, h)?;
+            input.consume(len as usize);
+            pixels
+        } else {
+            let mut data = Vec::new();
+            (&mut input).take(u64::from(len)).read_to_end(&mut data)?;
+            if data.len() != len as usize {
+                return Err("Incomplete layer".into());
+            }
+            decode_layer(&data, w, h)?
+        };
         layers.push(Layer {
             blend,
             name: String::from_utf8(name)?,
@@ -180,12 +195,89 @@ fn write_project(doc: &Doc, out: &mut (impl Write + Seek)) -> FileResult<()> {
         out.write_all(layer.name.as_bytes())?;
         let offset = out.stream_position()?;
         out.write_all(&[0; 4])?;
-        layer.pixels.write_to(out, ImageFormat::Png)?;
+        write_png(out, [w, h], Some(&layer.pixels), doc)?;
         let end = out.stream_position()?;
         let len = u32::try_from(end - offset - 4)?;
         out.seek(SeekFrom::Start(offset))?;
         out.write_all(&len.to_le_bytes())?;
         out.seek(SeekFrom::Start(end))?;
+    }
+    Ok(())
+}
+
+impl Doc {
+    fn single_layer(&self) -> Option<&Arc<RgbaImage>> {
+        let mut visible = self.layers.iter().filter(|l| l.visible && l.opacity > 0);
+        let layer = visible.next()?;
+        (layer.opacity == 255 && visible.next().is_none()).then_some(&layer.pixels)
+    }
+
+    pub fn flat_pixels(&self) -> Arc<RgbaImage> {
+        self.single_layer()
+            .cloned()
+            .unwrap_or_else(|| self.composite().into())
+    }
+
+    pub fn into_pixels(self) -> RgbaImage {
+        let pixels = self.flat_pixels();
+        drop(self);
+        Arc::unwrap_or_clone(pixels)
+    }
+}
+
+fn write_png(
+    out: &mut impl Write,
+    [w, h]: [u32; 2],
+    pixels: Option<&RgbaImage>,
+    doc: &Doc,
+) -> FileResult<()> {
+    let mut png = png::Encoder::new(out, w, h);
+    png.set_color(png::ColorType::Rgba);
+    png.set_depth(png::BitDepth::Eight);
+    png.set_deflate_compression(png::DeflateCompression::Level(1));
+    let mut encoder = png.write_header()?;
+    let mut stream = encoder.stream_writer_with_size(64 * 1024)?;
+    if let Some(image) = pixels {
+        stream.write_all(image)?;
+    } else {
+        for y in (0..h).step_by(32) {
+            stream.write_all(&doc.composite_region([0, y, w, 32.min(h - y)]))?;
+        }
+    }
+    stream.finish()?;
+    encoder.finish()?;
+    Ok(())
+}
+
+pub(super) fn write_image(
+    doc: &Doc,
+    ext: &str,
+    quality: u8,
+    out: &mut impl Write,
+) -> FileResult<()> {
+    let [w, h] = doc.size();
+    match ext {
+        "png" => write_png(out, [w, h], doc.single_layer().map(AsRef::as_ref), doc)?,
+        "webp" => WebPEncoder::new_lossless(out).write_image(
+            &doc.flat_pixels(),
+            w,
+            h,
+            image::ExtendedColorType::Rgba8,
+        )?,
+        "jpg" | "jpeg" => {
+            let mut pixels = doc.flat_pixels();
+            if pixels.pixels().any(|p| p[3] != 255) {
+                for pixel in Arc::make_mut(&mut pixels).pixels_mut() {
+                    let a = u16::from(pixel[3]);
+                    for c in &mut pixel.0[..3] {
+                        *c = (255 - ((255 - u16::from(*c)) * a + 127) / 255) as u8;
+                    }
+                    pixel[3] = 255;
+                }
+            }
+            JpegEncoder::new_with_quality(out, quality).encode_image(&*pixels)?;
+        }
+        _ => return Err("Save as .rpaint, .png, .jpg or .jpeg".into()),
     }
     Ok(())
 }
@@ -198,34 +290,17 @@ fn encode(doc: &Doc, ext: &str, quality: u8, out: &mut (impl Write + Seek)) -> F
     if !fits(w, h, doc.layers.len()) {
         return Err("Project is too large".into());
     }
-    match ext {
-        "rpaint" => write_project(doc, out)?,
-        "png" => doc.composite().write_to(out, ImageFormat::Png)?,
-        "webp" => doc.composite().write_to(out, ImageFormat::WebP)?,
-        "jpg" | "jpeg" => {
-            let mut pixels = doc.composite();
-            for pixel in pixels.pixels_mut() {
-                let a = u16::from(pixel[3]);
-                for c in &mut pixel.0[..3] {
-                    *c = (255 - ((255 - u16::from(*c)) * a + 127) / 255) as u8;
-                }
-                pixel[3] = 255;
-            }
-            JpegEncoder::new_with_quality(out, quality).encode_image(&pixels)?;
-        }
-        _ => return Err("Save as .rpaint, .png, .jpg or .jpeg".into()),
+    if ext == "rpaint" {
+        write_project(doc, out)
+    } else {
+        write_image(doc, ext, quality, out)
     }
-    Ok(())
 }
 
 #[cfg(any(test, target_arch = "wasm32"))]
 pub fn encode_bytes(doc: &Doc, ext: &str) -> Result<Vec<u8>, String> {
-    encode_quality(doc, ext, 94)
-}
-
-pub fn encode_quality(doc: &Doc, ext: &str, quality: u8) -> Result<Vec<u8>, String> {
     let mut out = Cursor::new(Vec::new());
-    encode(doc, &ext.to_ascii_lowercase(), quality, &mut out).map_err(|e| e.to_string())?;
+    encode(doc, &ext.to_ascii_lowercase(), 94, &mut out).map_err(|e| e.to_string())?;
     Ok(out.into_inner())
 }
 
@@ -318,6 +393,23 @@ mod tests {
         assert_eq!(flat.composite()[(1, 1)].0, [34, 174, 222, 255]);
         data[20] = 255;
         assert!(decode(path, &data).is_err());
+    }
+
+    #[test]
+    fn flat_exports_share_visible_pixels_and_keep_all_rows() {
+        let mut doc = example();
+        assert!(Arc::ptr_eq(&doc.flat_pixels(), &doc.layers[0].pixels));
+        doc.layers[0].opacity = 127;
+        assert!(!Arc::ptr_eq(&doc.flat_pixels(), &doc.layers[0].pixels));
+        let mut doc = Doc::new(75, 73);
+        doc.layers[1].blend = Blend::Multiply;
+        doc.layers[1].opacity = 121;
+        doc.stroke([1, 1], [73, 72], 13, [75, 52, 100, 246], false);
+        for ext in ["png", "rpaint", "webp"] {
+            let bytes = encode_bytes(&doc, ext).unwrap();
+            let output = decode(Path::new(&format!("test.{ext}")), &bytes).unwrap();
+            assert_eq!(doc.composite(), output.composite());
+        }
     }
 
     #[test]
