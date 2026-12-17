@@ -117,7 +117,7 @@ impl Editor {
         let image = if job.task == "cloud" {
             files::decode_limited(std::path::Path::new("Result.png"), &bytes, 16 * 1024 * 1024)
                 .ok()
-                .map(|doc| doc.composite())
+                .map(Doc::into_pixels)
         } else {
             RgbaImage::from_raw(x, y, bytes)
         };

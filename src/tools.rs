@@ -162,7 +162,7 @@ impl Editor {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned();
-                self.place(doc.composite(), name)
+                self.place(doc.into_pixels(), name)
             }
             Err(e) => self.status = e,
         }

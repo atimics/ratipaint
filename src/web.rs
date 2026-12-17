@@ -220,7 +220,7 @@ impl Editor {
     fn receive(&mut self, name: PathBuf, bytes: &[u8], place: bool) {
         match files::decode(&name, bytes) {
             Ok(doc) if place => self.place(
-                doc.composite(),
+                doc.into_pixels(),
                 name.file_stem()
                     .unwrap_or_default()
                     .to_string_lossy()

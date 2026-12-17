@@ -52,6 +52,28 @@ pub(super) struct Batch {
     ready: Option<Vec<u8>>,
 }
 
+const ZIP_LIMIT: usize = 96 << 20;
+struct Entry<'a, W> {
+    writer: &'a mut W,
+    used: &'a mut usize,
+}
+
+impl<W: Write> Write for Entry<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > ZIP_LIMIT.saturating_sub(*self.used) {
+            return Err(std::io::Error::other(
+                "ZIP exceeds 96 MB. Choose fewer images or sizes.",
+            ));
+        }
+        let n = self.writer.write(bytes)?;
+        *self.used += n;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
+    }
+}
+
 struct Job {
     ctx: Context,
     inputs: std::vec::IntoIter<Source>,
@@ -134,7 +156,7 @@ impl Job {
         let layer = engine::Layer {
             blend: Default::default(),
             name: String::new(),
-            pixels: doc.composite().into(),
+            pixels: doc.flat_pixels(),
             visible: true,
             opacity: 255,
         };
@@ -212,11 +234,7 @@ impl Job {
         }
         let doc = frame(source.clone(), [w, h], options.crop);
         let ext = options.ext;
-        let data = files::encode_quality(&doc, ext, options.quality)?;
-        self.bytes += data.len() + 512;
-        if self.bytes > 96 << 20 {
-            return Err("ZIP exceeds 96 MB. Choose fewer images or sizes.".into());
-        }
+        self.bytes += 512;
         self.count += 1;
         let file = format!("{:03}-{name}-{}-{w}x{h}.{ext}", self.count, PRESETS[i].0);
         self.zip
@@ -225,7 +243,16 @@ impl Job {
                 SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
             )
             .map_err(|e| e.to_string())?;
-        self.zip.write_all(&data).map_err(|e| e.to_string())?;
+        files::write_image(
+            &doc,
+            ext,
+            options.quality,
+            &mut Entry {
+                writer: &mut self.zip,
+                used: &mut self.bytes,
+            },
+        )
+        .map_err(|e| e.to_string())?;
         Ok(false)
     }
 }
@@ -403,6 +430,19 @@ mod tests {
         let crop = frame(src, [4, 4], true).composite();
         assert!(crop.pixels().all(|p| p.0 == [255, 0, 0, 255]));
         assert_eq!(doc.size(), [4, 2]);
+    }
+
+    #[test]
+    fn zip_entry_stops_before_limit() {
+        let mut used = ZIP_LIMIT - 2;
+        let mut buffer = vec![];
+        let mut entry = Entry {
+            writer: &mut buffer,
+            used: &mut used,
+        };
+        entry.write_all(&[1, 2]).unwrap();
+        assert!(entry.write_all(&[3]).is_err());
+        assert_eq!(buffer, [1, 2]);
     }
 
     #[test]
