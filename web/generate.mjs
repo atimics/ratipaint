@@ -1,16 +1,16 @@
-import { asset } from "./cache.mjs";
+import { asset, threads } from "./cache.mjs";
 
 const base = "https://huggingface.co/utkucoban/NanoDiffuser/resolve/1ddd730293a25d47a4393a372c21c18f00c16dfa/";
 const runtime = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.24.3/dist/";
 const files = {
   "ort-wasm-simd-threaded.asyncify.mjs": ["dee69056fbfedf946ba0d9026e191c1361c5455895355e03f4346bf9308e58eb", 48533],
-  "ort-wasm-simd-threaded.asyncify.wasm": ["f33595b9f7ea51aa6f646dd5a2bde6fbb1c7bcde0b9d2b5f240011a09c1830d0", 27190919],
+  "ort-wasm-simd-threaded.asyncify.wasm": ["blocks:8c4ce903e5743a92880a27620f6177edc9314754f512505dd4f6f174692a369c", 27190919],
   "ort.webgpu.min.mjs": ["c50f835ca8ee0999fef441f9319e507b0247923943aec034418b889904e94789", 67100],
   "text_encoder_q4.onnx": ["01d1fdf3d1639e7badb1f098488a22667642246afb7547b573d9aec9d9d12206", 165192],
-  "text_encoder_q4.onnx.data": ["009d9c5a79ea3db9f8fc5983744d1bd48fd853cdd2f7bec2501793c7c30e2f3b", 66276792],
+  "text_encoder_q4.onnx.data": ["blocks:8b3b7069f365d9ec9bc175487059199bc53db26dbe09bce229c8fb16c2aeca91", 66276792],
   "tokenizer/tokenizer.json": ["6d9109cc838977f3ca94a379eec36aecc7c807e1785cd729660ca2fc0171fb35", 3642073],
-  "unet_mixed_q4q8.onnx": ["7c9a3d95a680e075dc3a968d9487612134cc61b98480aac075308ec754b5fe97", 58597136],
-  "unet_mixed_q4q8.onnx.data": ["58139e40e882ada9f5b43b95ff2388fb10acff59a1ae14dcf84300665e235b04", 269300480],
+  "unet_mixed_q4q8.onnx": ["blocks:c2d32acac9018e0c4968ffa239b9523921510c874254f0b161fd37917030c548", 58597136],
+  "unet_mixed_q4q8.onnx.data": ["blocks:eb7a4888fe6c5ef1a2264370fce3600b61ca360a1d37455e1608b1fd7c5fa676", 269300480],
   "vae_decoder_fp16.onnx": ["815923524de29e78458f2a7d1bc11bbbd08de78530a6606a6cbf6fa33b30de28", 29879],
   "vae_decoder_fp16.onnx.data": ["d73caeb7485d734294055ecbe7be3306cb3af3cd87c1d812904508e5ff5db706", 2441088],
 };
@@ -55,35 +55,59 @@ function tokenize(prompt, {model, pre_tokenizer}) {
   return ids;
 }
 
-async function generate(prompt) {
+async function generate(prompt, cpuReleasedAt = 0) {
   const adapter = await navigator.gpu?.requestAdapter().catch(() => null);
   if (!globalThis.Float16Array)
     throw Error("Update your browser for float16 support.");
   const status = status => postMessage({status});
   const gpu = adapter?.features.has("shader-f16");
-  status(gpu ? "Loading WebGPU runtime" : "Loading CPU runtime");
+  const threadCount = gpu ? 1 : threads();
+  const wait = Math.min(2000, cpuReleasedAt - Date.now());
+  if (threadCount > 1 && wait > 0) {
+    status("Releasing previous model");
+    await new Promise(resolve => setTimeout(resolve, wait));
+  }
+  postMessage({status:gpu ? "Loading WebGPU runtime" : "Loading CPU runtime", threadedGeneration:threadCount > 1});
   async function script(name) {
     return URL.createObjectURL(new Blob([await load(name)], {type:"text/javascript"}));
   }
-  const ort = await import(await script("ort.webgpu.min.mjs"));
-  ort.env.wasm.numThreads = 1;
+  const entry = await script("ort.webgpu.min.mjs");
+  const ort = await import(entry);
+  URL.revokeObjectURL(entry);
+  ort.env.wasm.numThreads = threadCount;
   ort.env.wasm.wasmPaths = {mjs: await script("ort-wasm-simd-threaded.asyncify.mjs")};
   ort.env.wasm.wasmBinary = await load("ort-wasm-simd-threaded.asyncify.wasm");
   async function run(name, feeds, label) {
     status("Loading " + label);
     const path = name + ".onnx.data";
-    const session = await ort.InferenceSession.create(await load(name+".onnx"), {
+    const graph = await load(name + ".onnx");
+    const weights = await load(path);
+    const session = await ort.InferenceSession.create(graph, {
       executionProviders: gpu ? ["webgpu", "wasm"] : ["wasm"],
-      externalData: [{path, data:await load(path)}]
+      externalData: [{path, data: weights}]
     });
+    graph.buffer.transfer?.(0);
+    weights.buffer.transfer?.(0);
+    if (ort.env.wasm.wasmBinary) {
+      ort.env.wasm.wasmBinary.buffer.transfer?.(0);
+      ort.env.wasm.wasmBinary = undefined;
+      URL.revokeObjectURL(ort.env.wasm.wasmPaths.mjs);
+    }
     try {
       status("Running " + label);
-      return (await session.run(feeds))[session.outputNames[0]].data;
-    } finally { await session.release(); }
+      const [output] = session.outputNames;
+      const result = (await session.run(feeds, [output]))[output];
+      const data = result.data;
+      result.dispose();
+      return data;
+    } finally {
+      for (const input of Object.values(feeds)) input.dispose();
+      await session.release();
+    }
   }
-  const vocabulary = JSON.parse(new TextDecoder().decode(await load("tokenizer/tokenizer.json")));
+  const tokens = tokenize(prompt, JSON.parse(new TextDecoder().decode(await load("tokenizer/tokenizer.json"))));
   const hidden = await run("text_encoder_q4", {
-    input_ids: new ort.Tensor("int32", tokenize(prompt, vocabulary), [1,77])
+    input_ids: new ort.Tensor("int32", tokens, [1,77])
   }, "text encoder");
   const noise = Float32Array.from({length:16384}, () =>
     Math.sqrt(-2*Math.log(1-Math.random()))*Math.cos(2*Math.PI*Math.random()));
@@ -93,7 +117,9 @@ async function generate(prompt) {
     encoder_hidden_states:half(hidden,[1,77,768])
   }, "diffusion model");
   const estimate = new Float16Array(pred.buffer, pred.byteOffset, pred.length);
-  const latent = half(noise.map((n,i) => 14.642590522766113*n - 14.579278945922852*estimate[i]));
+  for (let i = 0; i < noise.length; i++)
+    noise[i] = 14.642590522766113 * noise[i] - 14.579278945922852 * estimate[i];
+  const latent = half(noise);
   const rgb = await run("vae_decoder_fp16", {latent}, "image decoder");
   const values = new Float16Array(rgb.buffer, rgb.byteOffset, rgb.length);
   const count = 512*512;
@@ -105,4 +131,4 @@ async function generate(prompt) {
   if (!values.every(Number.isFinite)) throw Error("GPU returned invalid pixels.");
   postMessage({pixels:new Uint8Array(pixels.buffer),width:512,height:512},[pixels.buffer]);
 }
-self.onmessage = ({data}) => generate(data.prompt).catch(e => postMessage({error:e.message}));
+self.onmessage = ({data}) => generate(data.prompt, data.cpuReleasedAt).catch(e => postMessage({error:e.message}));

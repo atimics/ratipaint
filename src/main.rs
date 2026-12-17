@@ -8,6 +8,8 @@ mod engine;
 mod files;
 mod finish;
 mod history;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod inference;
 mod paint;
 mod photo;
 mod render;
