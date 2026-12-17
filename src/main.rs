@@ -7,6 +7,7 @@ mod effects;
 mod engine;
 mod files;
 mod finish;
+mod history;
 mod paint;
 mod photo;
 mod selection;
@@ -21,7 +22,7 @@ use eframe::egui::*;
 use engine::Doc;
 #[cfg(not(target_arch = "wasm32"))]
 use rfd::FileDialog;
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result {
@@ -85,7 +86,7 @@ enum Action {
     Close,
     Resize,
 }
-type Snapshot = (Doc, u64);
+use history::Snapshot;
 
 struct Editor {
     doc: Doc,
@@ -236,48 +237,9 @@ impl Editor {
         self.crop = None;
     }
 
-    fn checkpoint(&mut self) {
-        self.invalidate();
-        self.status.clear();
-        self.undo.push((self.doc.clone(), self.rev));
-        self.counter += 1;
-        self.rev = self.counter;
-        self.redo.clear();
-        let mut seen = HashSet::new();
-        let mut bytes = 0;
-        for (i, (doc, _)) in self.undo.iter().enumerate().rev() {
-            for layer in &doc.layers {
-                if seen.insert(Arc::as_ptr(&layer.pixels)) {
-                    bytes += layer.pixels.len()
-                }
-            }
-            if bytes > 256 * 1024 * 1024 || self.undo.len() - i > 80 {
-                self.undo.drain(..=i);
-                break;
-            }
-        }
-    }
-
     fn edit(&mut self, f: impl FnOnce(&mut Doc)) {
         self.checkpoint();
         f(&mut self.doc);
-    }
-
-    fn history(&mut self, back: bool) {
-        let (mut_from, to) = if back {
-            (&mut self.undo, &mut self.redo)
-        } else {
-            (&mut self.redo, &mut self.undo)
-        };
-        if let Some((doc, rev)) = mut_from.pop() {
-            if doc.size() != self.doc.size() {
-                self.zoom = 0.
-            }
-            to.push((std::mem::replace(&mut self.doc, doc), self.rev));
-            self.rev = rev;
-            self.status.clear();
-            self.invalidate()
-        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -647,13 +609,14 @@ impl Editor {
             Move => self.move_layer(at, start),
             Fill => self.edit(|d| d.fill(at, color)),
             Brush | Eraser => {
-                if start {
+                if start || self.last.is_none() {
                     let old = self.texture.take();
-                    self.checkpoint();
+                    self.start_stroke();
                     self.texture = old;
                 }
                 if self.last != Some(at) {
                     let from = self.last.unwrap_or(at);
+                    self.capture_stroke(from, at);
                     self.doc
                         .stroke(from, at, self.size, color, self.tool == Eraser);
                     self.refresh_stroke(from, at);
