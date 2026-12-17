@@ -1,4 +1,5 @@
 mod ai;
+mod recovery;
 use super::*;
 use js_sys::{Array, Uint8Array};
 use std::{
@@ -23,7 +24,12 @@ pub async fn start() -> Result<(), JsValue> {
         webgl_context_option: eframe::WebGlContextOption::WebGl2,
         ..Default::default()
     };
-    let (doc, path) = if web_sys::window().unwrap().location().search()? == "?example=afterglow" {
+    let recovery = recovery::restore().await;
+    let failed = recovery.is_err();
+    let recovered = matches!(recovery, Ok(Some(_)));
+    let (doc, path) = if let Ok(Some(doc)) = recovery {
+        doc
+    } else if web_sys::window().unwrap().location().search()? == "?example=afterglow" {
         let path = PathBuf::from("Afterglow.rpaint");
         let doc = files::decode(&path, include_bytes!("../web/Afterglow.rpaint"))?;
         (doc, Some(path))
@@ -34,9 +40,24 @@ pub async fn start() -> Result<(), JsValue> {
         .start(
             canvas,
             options,
-            Box::new(move |cc| Ok(Box::new(Editor::with_document(&cc.egui_ctx, doc, path)))),
+            Box::new(move |cc| {
+                let mut app = Editor::with_document(&cc.egui_ctx, doc, path);
+                if recovered {
+                    app.web.initial = false;
+                    app.counter = 1;
+                    app.rev = 1;
+                    app.status = "Recovered pre-AI project · Save project to keep it".into();
+                } else if failed {
+                    app.status = "Could not recover the interrupted project".into();
+                }
+                Ok(Box::new(app))
+            }),
         )
-        .await
+        .await?;
+    if recovered {
+        recovery::recovered();
+    }
+    Ok(())
 }
 
 type Incoming = Result<(PathBuf, Vec<u8>, bool), String>;
@@ -61,6 +82,7 @@ pub(super) struct Browser {
     pub(super) ctx: Context,
     pub(super) batch_files: Rc<RefCell<Option<web_sys::FileList>>>,
     ai: ai::Ai,
+    initial: bool,
     input: HtmlInputElement,
     place: Rc<Cell<bool>>,
     inbox: Inbox,
@@ -134,6 +156,7 @@ impl Browser {
         Self {
             ctx: ctx.clone(),
             ai: Default::default(),
+            initial: true,
             input,
             batch_files,
             place,
@@ -236,6 +259,7 @@ impl Editor {
     }
     pub(super) fn open(&mut self, p: PathBuf) {
         if let Some(doc) = self.web.next.take() {
+            self.web.initial = false;
             self.reset(doc, Some(p))
         }
     }
@@ -262,6 +286,7 @@ impl Editor {
         self.status = format!("Download requested · {name}");
         if !export {
             self.path = Some(name.into());
+            self.web.initial = false;
             self.saved = self.rev
         }
         true

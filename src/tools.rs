@@ -111,6 +111,10 @@ impl Editor {
         };
         self.doc
             .shift(&original.layers[original.active].pixels, delta);
+        #[cfg(target_arch = "wasm32")]
+        if self.movement.is_none() {
+            self.trim_history();
+        }
         self.movement = Some(delta);
         self.texture = None;
     }

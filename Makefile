@@ -15,7 +15,7 @@ app:
 	codesign --force --sign - target/RatiPaint.app
 	codesign --verify --strict target/RatiPaint.app
 
-AI_FILES := web/ai.mjs web/cache.mjs web/generate.mjs web/local.mjs web/router.mjs
+AI_FILES := web/ai.mjs web/recovery.mjs web/cache.mjs web/generate.mjs web/stages.mjs web/local.mjs web/router.mjs
 
 .PHONY: web
 web:
